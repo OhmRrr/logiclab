@@ -106,6 +106,68 @@ function wirePath(x1, y1, x2, y2) {
     ' C ' + c1x + ' ' + y1 + ', ' + c2x + ' ' + y2 + ', ' + x2 + ' ' + y2;
 }
 
+// ---------- Wire cutter geometry (world space) ----------
+// Same control points as wirePath(), sampled into straight segments so the
+// cut stroke can be distance-tested against the curve.
+function wireSamples(x1, y1, x2, y2, steps) {
+  const dx = Math.max(Math.abs(x2 - x1) * 0.5, 40);
+  const c1x = x1 + dx;
+  const c2x = x2 - dx;
+  const pts = [];
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const u = 1 - t;
+    const x = u * u * u * x1 + 3 * u * u * t * c1x + 3 * u * t * t * c2x + t * t * t * x2;
+    const y = u * u * u * y1 + 3 * u * u * t * y1 + 3 * u * t * t * y2 + t * t * t * y2;
+    pts.push({ x, y });
+  }
+  return pts;
+}
+
+function pointSegDist(px, py, ax, ay, bx, by) {
+  const vx = bx - ax;
+  const vy = by - ay;
+  const len2 = vx * vx + vy * vy;
+  let t = len2 === 0 ? 0 : ((px - ax) * vx + (py - ay) * vy) / len2;
+  if (t < 0) t = 0; else if (t > 1) t = 1;
+  const cx = ax + t * vx;
+  const cy = ay + t * vy;
+  return Math.hypot(px - cx, py - cy);
+}
+
+function orient(ax, ay, bx, by, cx, cy) {
+  return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+}
+
+// Shortest distance between two line segments (0 when they cross).
+function segSegDist(ax, ay, bx, by, cx, cy, dx, dy) {
+  const o1 = orient(ax, ay, bx, by, cx, cy);
+  const o2 = orient(ax, ay, bx, by, dx, dy);
+  const o3 = orient(cx, cy, dx, dy, ax, ay);
+  const o4 = orient(cx, cy, dx, dy, bx, by);
+  if (((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))) {
+    return 0;
+  }
+  return Math.min(
+    pointSegDist(ax, ay, cx, cy, dx, dy),
+    pointSegDist(bx, by, cx, cy, dx, dy),
+    pointSegDist(cx, cy, ax, ay, bx, by),
+    pointSegDist(dx, dy, ax, ay, bx, by)
+  );
+}
+
+// Distance from the cut stroke (sx,sy -> ex,ey) to the wire curve.
+function strokeWireDist(sx, sy, ex, ey, x1, y1, x2, y2) {
+  const pts = wireSamples(x1, y1, x2, y2, 16);
+  let best = Infinity;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const d = segSegDist(sx, sy, ex, ey, pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y);
+    if (d < best) best = d;
+    if (best === 0) break;
+  }
+  return best;
+}
+
 // ============================================================
 // SVG Gate body shapes (unique silhouettes per family)
 // ============================================================
@@ -213,7 +275,7 @@ function CircuitNode({ node, selected, signal, onToggleInput, onPortDown, onSele
     return (
       <g transform={'translate(' + node.x + ',' + node.y + ')'}>
         <g className="gate gate-hitbox"
-          onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); capturePointer(e); onSelect(node.id, e); }}>
+          onPointerDown={(e) => { if (e.pointerType === 'mouse' && e.button !== 0) return; e.stopPropagation(); e.preventDefault(); capturePointer(e); onSelect(node.id, e); }}>
           <rect width={w} height={h} rx={10}
             fill="#1E293B"
             stroke={selected ? '#22D3EE' : '#334155'}
@@ -222,7 +284,7 @@ function CircuitNode({ node, selected, signal, onToggleInput, onPortDown, onSele
           <text x={12} y={h / 2 + 5} fill="#94A3B8" fontSize={13} fontWeight={600}
             fontFamily="JetBrains Mono, monospace"
             style={{ pointerEvents: 'none' }}>{node.label}</text>
-          <g onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); onToggleInput(node.id); }}
+          <g onPointerDown={(e) => { if (e.pointerType === 'mouse' && e.button !== 0) return; e.stopPropagation(); e.preventDefault(); onToggleInput(node.id); }}
             style={{ cursor: 'pointer' }}>
             <rect x={64} y={h / 2 - 12} width={44} height={24} rx={12}
               fill={node.state ? '#164E63' : '#0F172A'}
@@ -246,7 +308,7 @@ function CircuitNode({ node, selected, signal, onToggleInput, onPortDown, onSele
     return (
       <g transform={'translate(' + node.x + ',' + node.y + ')'}>
         <g className="gate gate-hitbox"
-          onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); capturePointer(e); onSelect(node.id, e); }}>
+          onPointerDown={(e) => { if (e.pointerType === 'mouse' && e.button !== 0) return; e.stopPropagation(); e.preventDefault(); capturePointer(e); onSelect(node.id, e); }}>
           <rect x={10} width={w - 10} height={h} rx={10}
             fill="#1E293B"
             stroke={selected ? '#22D3EE' : '#334155'}
@@ -287,7 +349,7 @@ function CircuitNode({ node, selected, signal, onToggleInput, onPortDown, onSele
           fill={selected ? '#22D3EE' : '#475569'} onPortDown={onPortDown} />
       )}
       <g className="gate gate-hitbox"
-        onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); capturePointer(e); onSelect(node.id, e); }}>
+        onPointerDown={(e) => { if (e.pointerType === 'mouse' && e.button !== 0) return; e.stopPropagation(); e.preventDefault(); capturePointer(e); onSelect(node.id, e); }}>
         <GateBody type={node.type} w={w} h={h} selected={selected} />
         <text x={w / 2 - 6} y={h / 2 + 5} fill="#CBD5E1" fontSize={12} fontWeight={700}
           textAnchor="middle" fontFamily="Inter, sans-serif" style={{ pointerEvents: 'none' }}>
@@ -313,10 +375,20 @@ export default function App() {
   const [mousePos, setMousePos] = useState({ x: 0, y: 0 });
   const [drag, setDrag] = useState(null); // {id, dx, dy, pointerId}
   const [pan, setPan] = useState({ x: 0, y: 0 });
-  const [panning, setPanning] = useState(null); // {startX, startY, panX, panY}
+  const [panning, setPanning] = useState(null); // {startX, startY, panX, panY, pointerId, moved}
+  const [zoom, setZoom] = useState(1); // 0.25 .. 4, screen = world * zoom + pan
+  const [cut, setCut] = useState(null); // {pointerId, sx, sy, cx, cy, startWorld, curWorld, hits}
 
   const svgRef = useRef(null);
   const idCounter = useRef(1);
+  const zoomRef = useRef(1);
+  const panRef = useRef({ x: 0, y: 0 });
+  const wiresRef = useRef([]);
+  const nodesRef = useRef([]);
+  useEffect(() => { zoomRef.current = zoom; }, [zoom]);
+  useEffect(() => { panRef.current = pan; }, [pan]);
+  useEffect(() => { wiresRef.current = wires; }, [wires]);
+  useEffect(() => { nodesRef.current = nodes; }, [nodes]);
 
   // ---------- Simulation ----------
   // Simulate, then persist settled values back onto node objects so the
@@ -353,19 +425,26 @@ export default function App() {
   }, [structureKey]);
 
   // ---------- Canvas mouse helpers ----------
+  // Screen (client) point -> world point, inverting translate(pan) then scale(zoom).
   const getSvgPoint = useCallback((clientX, clientY) => {
     const rect = svgRef.current.getBoundingClientRect();
     return {
-      x: clientX - rect.left - pan.x,
-      y: clientY - rect.top - pan.y,
+      x: (clientX - rect.left - pan.x) / zoom,
+      y: (clientY - rect.top - pan.y) / zoom,
     };
-  }, [pan]);
+  }, [pan, zoom]);
+
+  // Screen point relative to the canvas wrapper (for the knife overlay).
+  const getScreenPoint = useCallback((clientX, clientY) => {
+    const rect = svgRef.current ? svgRef.current.getBoundingClientRect() : { left: 0, top: 0 };
+    return { x: clientX - rect.left, y: clientY - rect.top };
+  }, []);
 
   // ---------- Palette: add component at canvas center ----------
   const addComponent = useCallback((type) => {
     const rect = svgRef.current ? svgRef.current.getBoundingClientRect() : { width: 1200, height: 800 };
-    const cx = snap((rect.width / 2 - pan.x) - GATE_W / 2 + (idCounter.current % 7) * 40);
-    const cy = snap((rect.height / 2 - pan.y) - GATE_H / 2 + (idCounter.current % 5) * 50 - 100);
+    const cx = snap((rect.width / 2 - pan.x) / zoom - GATE_W / 2 + (idCounter.current % 7) * 40);
+    const cy = snap((rect.height / 2 - pan.y) / zoom - GATE_H / 2 + (idCounter.current % 5) * 50 - 100);
 
     let node;
     if (type === 'INPUT') {
@@ -378,7 +457,7 @@ export default function App() {
     idCounter.current += 1;
     setNodes(prev => prev.concat([node]));
     setSelectedId(node.id);
-  }, [pan]);
+  }, [pan, zoom]);
 
   // Always-fresh pending wire for pointerup hit-testing
   const pendingWireRef = useRef(null);
@@ -465,6 +544,7 @@ export default function App() {
           x: panning.panX + (e.clientX - panning.startX),
           y: panning.panY + (e.clientY - panning.startY),
         });
+        if (!panning.moved) setPanning({ ...panning, moved: true });
       }
     };
     const onUp = (e) => {
@@ -489,20 +569,126 @@ export default function App() {
     };
   }, [pendingWire, drag, panning, getSvgPoint, completeWireDrag]);
 
+  // ---------- Right-button hold: wire cutter ----------
+  // Wires whose curve comes within CUT_THRESHOLD world px of the cut stroke.
+  const CUT_THRESHOLD = 8;
+  const CUT_MIN_DRAG = 3; // screen px the pointer must travel before cutting
+
+  const cutWireIds = useCallback((sx, sy, ex, ey) => {
+    const ids = [];
+    const ws = wiresRef.current;
+    const ns = nodesRef.current;
+    for (let i = 0; i < ws.length; i++) {
+      const w = ws[i];
+      const fromNode = ns.find(n => n.id === w.from);
+      const toNode = ns.find(n => n.id === w.to);
+      if (!fromNode || !toNode) continue;
+      const p1 = portPos(fromNode, w.fromPort, true);
+      const p2 = portPos(toNode, w.toPort, false);
+      // Works the same for input->output and output->input wires: the curve is
+      // sampled from the stored endpoints, and the distance is symmetric.
+      if (strokeWireDist(sx, sy, ex, ey, p1.x, p1.y, p2.x, p2.y) < CUT_THRESHOLD) {
+        ids.push(w.id);
+      }
+    }
+    return ids;
+  }, []);
+
+  const cutRef = useRef(null);
+  useEffect(() => { cutRef.current = cut; }, [cut]);
+  const cutActive = !!cut;
+
+  useEffect(() => {
+    if (!cutActive) return;
+    const onMove = (e) => {
+      const c = cutRef.current;
+      if (!c || e.pointerId !== c.pointerId) return;
+      const scr = getScreenPoint(e.clientX, e.clientY);
+      const w = getSvgPoint(e.clientX, e.clientY);
+      const moved = Math.abs(scr.x - c.sx) + Math.abs(scr.y - c.sy) > CUT_MIN_DRAG;
+      const hits = moved ? cutWireIds(c.startWorld.x, c.startWorld.y, w.x, w.y) : [];
+      setCut({ pointerId: c.pointerId, sx: c.sx, sy: c.sy, cx: scr.x, cy: scr.y, startWorld: c.startWorld, curWorld: w, hits, moved });
+    };
+    const onUp = (e) => {
+      const c = cutRef.current;
+      if (!c || e.pointerId !== c.pointerId) return;
+      if (e.pointerType === 'mouse' && e.button !== 2) return; // wait for the right button
+      const scr = getScreenPoint(e.clientX, e.clientY);
+      const w = getSvgPoint(e.clientX, e.clientY);
+      const moved = Math.abs(scr.x - c.sx) + Math.abs(scr.y - c.sy) > CUT_MIN_DRAG;
+      const ids = moved ? cutWireIds(c.startWorld.x, c.startWorld.y, w.x, w.y) : [];
+      setCut(null);
+      if (ids.length > 0) {
+        const kill = new Set(ids);
+        setWires(prev => prev.filter(wire => !kill.has(wire.id)));
+        setSelectedId(prev => (prev && kill.has(prev) ? null : prev));
+      }
+    };
+    const onCancel = (e) => {
+      const c = cutRef.current;
+      if (!c || e.pointerId !== c.pointerId) return;
+      setCut(null);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+    };
+  }, [cutActive, cutWireIds, getScreenPoint, getSvgPoint]);
+
   const handleCanvasPointerDown = useCallback((e) => {
-    // left or middle button on empty canvas starts panning
+    if (e.pointerType === 'mouse' && e.button === 2) {
+      // Right button: start cut mode immediately (knife appears on press)
+      e.preventDefault();
+      capturePointer(e);
+      const scr = getScreenPoint(e.clientX, e.clientY);
+      const w = getSvgPoint(e.clientX, e.clientY);
+      setPendingWire(null);
+      setDrag(null);
+      setPanning(null);
+      setCut({ pointerId: e.pointerId, sx: scr.x, sy: scr.y, cx: scr.x, cy: scr.y, startWorld: w, curWorld: w, hits: [], moved: false });
+      return;
+    }
+    // Left button on empty canvas, or middle button anywhere: pan
     if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return;
     e.preventDefault();
     capturePointer(e);
-    setSelectedId(null);
+    if (e.button === 0) setSelectedId(null);
     setPendingWire(null);
     setDrag(null);
-    setPanning({ startX: e.clientX, startY: e.clientY, panX: pan.x, panY: pan.y, pointerId: e.pointerId });
-  }, [pan]);
+    setCut(null);
+    setPanning({ startX: e.clientX, startY: e.clientY, panX: pan.x, panY: pan.y, pointerId: e.pointerId, button: e.button, moved: false });
+  }, [pan, getScreenPoint, getSvgPoint]);
 
-  const handleWheel = useCallback((e) => {
-    // Pan with wheel; no zoom to keep grid math simple and robust
-    setPan(prev => ({ x: prev.x - e.deltaX, y: prev.y - e.deltaY }));
+  // ---------- Wheel = zoom to cursor (native non-passive listener) ----------
+  // React's onWheel is passive, so e.preventDefault() there would not stop the
+  // page from scrolling. Register a real wheel listener on the SVG instead.
+  useEffect(() => {
+    const el = svgRef.current;
+    if (!el) return;
+    const onWheel = (e) => {
+      e.preventDefault();
+      const rect = el.getBoundingClientRect();
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+      let dy = e.deltaY;
+      if (e.deltaMode === 1) dy *= 16;
+      else if (e.deltaMode === 2) dy *= rect.height;
+      const prev = zoomRef.current;
+      let next = prev * Math.exp(-dy * 0.0015);
+      if (next < 0.25) next = 0.25;
+      else if (next > 4) next = 4;
+      if (next === prev) return;
+      const p = panRef.current;
+      // Keep the world point under the cursor fixed: pan' = s - (s - pan) * next / prev
+      setPan({ x: sx - (sx - p.x) * (next / prev), y: sy - (sy - p.y) * (next / prev) });
+      setZoom(next);
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
   }, []);
 
   // ---------- Toggle input ----------
@@ -654,13 +840,22 @@ export default function App() {
 
         <div className="relative flex min-h-0 flex-1">
           {/* ---------- Canvas ---------- */}
-          <div className="canvas-wrap relative min-w-0 flex-1">
+          <div
+            className={'canvas-wrap relative min-w-0 flex-1' + (cut ? ' cutting' : '')}
+            onContextMenu={(e) => e.preventDefault()}
+          >
             <svg
               ref={svgRef}
               className="canvas-surface absolute inset-0 h-full w-full"
-              style={{ cursor: panning ? 'grabbing' : 'default' }}
+              style={{
+                cursor: cut
+                  ? 'none'
+                  : panning
+                    ? (panning.moved ? 'grabbing' : 'grab')
+                    : 'default',
+              }}
               onPointerDown={handleCanvasPointerDown}
-              onWheel={handleWheel}
+              onContextMenu={(e) => e.preventDefault()}
             >
               <defs>
                 <pattern id={gridPatternId} width={GRID} height={GRID} patternUnits="userSpaceOnUse">
@@ -676,8 +871,9 @@ export default function App() {
                 </marker>
               </defs>
 
-              {/* Pannable world */}
-              <g transform={'translate(' + pan.x + ',' + pan.y + ')'}>
+              {/* Pannable + zoomable world: screen = world * zoom + pan. The grid
+                  pattern stays 20 world units, so snapping and the grid scale together. */}
+              <g transform={'translate(' + pan.x + ',' + pan.y + ') scale(' + zoom + ')'}>
                 <rect
                   x={-10000} y={-10000} width={20000} height={20000}
                   fill={'url(#' + gridPatternId + ')'}
@@ -693,15 +889,16 @@ export default function App() {
                   const p2 = portPos(toNode, w.toPort, false);
                   const sig = sim.values[w.from] === 1;
                   const d = wirePath(p1.x, p1.y, p2.x, p2.y);
+                  const cutHover = !!(cut && cut.hits && cut.hits.indexOf(w.id) !== -1);
                   return (
                     <path
                       key={w.id}
                       d={d}
                       fill="none"
                       strokeWidth={selectedId === w.id ? 3 : 2}
-                      className={(sig ? 'wire wire-active wire-glow-transition' : 'wire wire-inactive wire-glow-transition')}
+                      className={(sig ? 'wire wire-active wire-glow-transition' : 'wire wire-inactive wire-glow-transition') + (cutHover ? ' wire-cut' : '')}
                       markerEnd={sig ? 'url(#arrowActive)' : 'url(#arrowInactive)'}
-                      onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); selectWire(w.id); }}
+                      onPointerDown={(e) => { if (e.pointerType === 'mouse' && e.button !== 0) return; e.stopPropagation(); e.preventDefault(); selectWire(w.id); }}
                     />
                   );
                 })}
@@ -735,6 +932,27 @@ export default function App() {
                 />
               </g>
             </svg>
+
+            {/* Wire cutter overlay — screen space, above gates and wires, never
+                intercepts the pointer. Knife tip sits exactly on the pointer. */}
+            {cut && (
+              <svg className="knife-layer" aria-hidden="true">
+                <line
+                  className="cut-stroke"
+                  x1={cut.sx} y1={cut.sy}
+                  x2={cut.cx} y2={cut.cy}
+                />
+                <g className="knife-glow" transform={'translate(' + cut.cx + ',' + cut.cy + ') rotate(45)'}>
+                  {/* blade: tip at (0,0) */}
+                  <path d="M 0 0 L 22 -6 L 22 6 Z" fill="#E2E8F0" stroke="#F8FAFC" strokeWidth="0.75" strokeLinejoin="round" />
+                  <path d="M 0 0 L 22 6 L 22 1 L 4 1 Z" fill="#94A3B8" opacity="0.55" />
+                  {/* handle */}
+                  <rect x="22" y="-4" width="10" height="8" rx="2.5" fill="#7F1D1D" />
+                  {/* red edge along the blade */}
+                  <path d="M 0 0 L 22 6" stroke="#EF4444" strokeWidth="1.2" fill="none" />
+                </g>
+              </svg>
+            )}
 
             {/* Canvas hint */}
             {nodes.length === 0 && (

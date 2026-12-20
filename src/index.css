@@ -113,6 +113,37 @@ html, body, #root {
 .wire-preview {
   pointer-events: none;
 }
+.wire.wire-cut {
+  stroke: #EF4444;
+  filter: drop-shadow(0 0 6px rgba(239, 68, 68, 0.9));
+}
+
+/* ---------- Wire cutter (right-button hold) ---------- */
+.knife-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 30;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.cut-stroke {
+  stroke: #EF4444;
+  stroke-width: 2;
+  stroke-dasharray: 6 4;
+  stroke-linecap: round;
+  fill: none;
+  filter: drop-shadow(0 0 4px rgba(239, 68, 68, 0.8));
+}
+.knife-glow {
+  filter: drop-shadow(0 0 6px rgba(239, 68, 68, 0.9));
+}
+.canvas-wrap.cutting,
+.canvas-wrap.cutting * {
+  cursor: none !important;
+}
 
 /* ---------- Toggle switch knob ---------- */
 .switch-knob { transition: transform 0.18s cubic-bezier(0.4, 0, 0.2, 1); }
