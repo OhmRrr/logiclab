@@ -470,6 +470,7 @@ export default function App() {
   const [wires, setWires] = useState([]);
   const [selectedId, setSelectedId] = useState(null);
   const [panelOpen, setPanelOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(false); // drawer toggle, only used below 900px
   const [explainOpen, setExplainOpen] = useState(false);
   const [pendingWire, setPendingWire] = useState(null); // {from, fromPort, fromDir, pointerId}
   const [mousePos, setMousePos] = useState({ x: 0, y: 0 });
@@ -866,8 +867,8 @@ export default function App() {
     <div className="flex h-screen w-screen overflow-hidden bg-[#0B1120] font-sans text-slate-200">
 
       {/* ================= Sidebar (Palette) ================= */}
-      <aside className="flex w-56 shrink-0 flex-col border-r border-[#334155] bg-[#0F172A]">
-        <div className="border-b border-[#334155] px-4 py-4">
+      <aside className={'ll-sidebar' + (sidebarOpen ? ' ll-sidebar-open' : '')}>
+        <div className="ll-sidebar-brand">
           <div className="flex items-center gap-2">
             <svg width="22" height="22" viewBox="0 0 32 32">
               <rect width="32" height="32" rx="8" fill="#164E63" />
@@ -884,81 +885,99 @@ export default function App() {
           </div>
         </div>
 
-        <div className="thin-scroll flex-1 overflow-y-auto p-3">
-          <div className="mb-2 px-1 text-[10px] font-bold uppercase tracking-widest text-slate-500">
-            Gates
-          </div>
-          <PaletteButton label="AND"  onClick={() => addComponent('AND')} />
-          <PaletteButton label="OR"   onClick={() => addComponent('OR')} />
-          <PaletteButton label="NOT"  onClick={() => addComponent('NOT')} />
-          <PaletteButton label="NAND" onClick={() => addComponent('NAND')} />
-          <PaletteButton label="NOR"  onClick={() => addComponent('NOR')} />
-          <PaletteButton label="XOR"  onClick={() => addComponent('XOR')} />
-          <PaletteButton label="XNOR" onClick={() => addComponent('XNOR')} />
-          <PaletteButton label="BUFFER" onClick={() => addComponent('BUFFER')} />
-          <PaletteButton label="AND3" onClick={() => addComponent('AND3')} />
-          <PaletteButton label="AND4" onClick={() => addComponent('AND4')} />
-          <PaletteButton label="OR3"  onClick={() => addComponent('OR3')} />
-          <PaletteButton label="OR4"  onClick={() => addComponent('OR4')} />
-          <PaletteButton label="NAND3" onClick={() => addComponent('NAND3')} />
-          <PaletteButton label="NOR3" onClick={() => addComponent('NOR3')} />
-          <PaletteButton label="XOR3" onClick={() => addComponent('XOR3')} />
-          <PaletteButton label="PARITY (4-in)" onClick={() => addComponent('PARITY')} />
+        {/* ---------- GATES: its own scroll container, max-height 40vh, sticky header ---------- */}
+        <section className="ll-section ll-section-gates" aria-label="Gates">
+          <div className="ll-section-head">Gates</div>
+          <div className="ll-section-body">
+            <div className="ll-gate-grid">
+              <PaletteButton label="AND"  onClick={() => addComponent('AND')} />
+              <PaletteButton label="OR"   onClick={() => addComponent('OR')} />
+              <PaletteButton label="NOT"  onClick={() => addComponent('NOT')} />
+              <PaletteButton label="NAND" onClick={() => addComponent('NAND')} />
+              <PaletteButton label="NOR"  onClick={() => addComponent('NOR')} />
+              <PaletteButton label="XOR"  onClick={() => addComponent('XOR')} />
+              <PaletteButton label="XNOR" onClick={() => addComponent('XNOR')} />
+              <PaletteButton label="BUFFER" onClick={() => addComponent('BUFFER')} />
+              <PaletteButton label="AND3" onClick={() => addComponent('AND3')} />
+              <PaletteButton label="AND4" onClick={() => addComponent('AND4')} />
+              <PaletteButton label="OR3"  onClick={() => addComponent('OR3')} />
+              <PaletteButton label="OR4"  onClick={() => addComponent('OR4')} />
+              <PaletteButton label="NAND3" onClick={() => addComponent('NAND3')} />
+              <PaletteButton label="NOR3" onClick={() => addComponent('NOR3')} />
+              <PaletteButton label="XOR3" onClick={() => addComponent('XOR3')} />
+              <PaletteButton label="PARITY (4-in)" onClick={() => addComponent('PARITY')} />
+            </div>
 
-          <div className="mb-2 mt-4 px-1 text-[10px] font-bold uppercase tracking-widest text-slate-500">
-            Special outputs & cells
-          </div>
-          <PaletteButton label="TRI-STATE BUF" onClick={() => addComponent('TRI')} />
-          <PaletteButton label="OPEN-COLLECTOR" onClick={() => addComponent('OC')} />
-          <PaletteButton label="SCHMITT TRIGGER" onClick={() => addComponent('SCHMITT')} />
-          <PaletteButton label="TRANSMISSION GATE" onClick={() => addComponent('TG')} />
-          <PaletteButton label="HALF-ADDER CELL" onClick={() => addComponent('HA')} />
-          <PaletteButton label="FULL-ADDER CELL" onClick={() => addComponent('FA')} />
+            <div className="ll-subhead">Special outputs &amp; cells</div>
+            <div className="ll-gate-grid">
+              <PaletteButton label="TRANSMISSION GATE" onClick={() => addComponent('TG')} compact wide />
+              <PaletteButton label="TRI-STATE BUF" onClick={() => addComponent('TRI')} compact />
+              <PaletteButton label="OPEN-COLLECTOR" onClick={() => addComponent('OC')} compact />
+              <PaletteButton label="SCHMITT TRIGGER" onClick={() => addComponent('SCHMITT')} compact />
+              <PaletteButton label="HALF-ADDER CELL" onClick={() => addComponent('HA')} compact />
+              <PaletteButton label="FULL-ADDER CELL" onClick={() => addComponent('FA')} compact />
+            </div>
 
-          <div className="mb-2 mt-4 px-1 text-[10px] font-bold uppercase tracking-widest text-slate-500">
-            I/O
+            <div className="ll-subhead">I/O</div>
+            <div className="ll-gate-grid">
+              <PaletteButton label="INPUT SWITCH" onClick={() => addComponent('INPUT')} accent />
+              <PaletteButton label="OUTPUT LED" onClick={() => addComponent('OUTPUT')} accent />
+            </div>
           </div>
-          <PaletteButton label="INPUT SWITCH" onClick={() => addComponent('INPUT')} accent />
-          <PaletteButton label="OUTPUT LED" onClick={() => addComponent('OUTPUT')} accent />
-        </div>
+        </section>
 
-        <div className="border-t border-[#334155] p-3">
-          <div className="mb-2 px-1 text-[10px] font-bold uppercase tracking-widest text-slate-500">
-            Presets
+        {/* ---------- PRESETS: flex: 1 1 auto + min-height: 0 + overflow-y: auto ---------- */}
+        <section className="ll-section ll-section-presets" aria-label="Presets">
+          <div className="ll-section-head">Presets</div>
+          <div className="ll-section-body ll-preset-list">
+            <PresetButton label="Half Adder" onClick={() => loadPreset('half-adder')} />
+            <PresetButton label="Full Adder" onClick={() => loadPreset('full-adder')} />
+            <PresetButton label="Half Subtractor" onClick={() => loadPreset('half-subtractor')} />
+            <PresetButton label="Full Subtractor" onClick={() => loadPreset('full-subtractor')} />
+            <PresetButton label="4-bit Ripple Adder" onClick={() => loadPreset('rca4')} />
+            <PresetButton label="2:1 MUX" onClick={() => loadPreset('mux')} />
+            <PresetButton label="4:1 MUX" onClick={() => loadPreset('mux4')} />
+            <PresetButton label="2-4 Decoder" onClick={() => loadPreset('decoder')} />
+            <PresetButton label="3-8 Decoder" onClick={() => loadPreset('decoder38')} />
+            <PresetButton label="1-4 Demux" onClick={() => loadPreset('demux14')} />
+            <PresetButton label="4-2 Encoder" onClick={() => loadPreset('encoder42')} />
+            <PresetButton label="Priority Encoder" onClick={() => loadPreset('priority-encoder')} />
+            <PresetButton label="2-bit Comparator" onClick={() => loadPreset('comparator2')} />
+            <PresetButton label="4-bit Parity Gen" onClick={() => loadPreset('parity4')} />
+            <PresetButton label="SR Latch (NOR)" onClick={() => loadPreset('sr-latch')} />
+            <PresetButton label="Gated SR Latch" onClick={() => loadPreset('gated-sr-latch')} />
+            <PresetButton label="D Latch" onClick={() => loadPreset('d-latch')} />
+            <PresetButton label="D Flip-Flop (M-S)" onClick={() => loadPreset('d-flip-flop')} />
+            <PresetButton label="JK Flip-Flop (M-S)" onClick={() => loadPreset('jk-flip-flop')} />
+            <PresetButton label="T Flip-Flop" onClick={() => loadPreset('t-flip-flop')} />
           </div>
-          <PresetButton label="Half Adder" onClick={() => loadPreset('half-adder')} />
-          <PresetButton label="Full Adder" onClick={() => loadPreset('full-adder')} />
-          <PresetButton label="Half Subtractor" onClick={() => loadPreset('half-subtractor')} />
-          <PresetButton label="Full Subtractor" onClick={() => loadPreset('full-subtractor')} />
-          <PresetButton label="4-bit Ripple Adder" onClick={() => loadPreset('rca4')} />
-          <PresetButton label="2:1 MUX" onClick={() => loadPreset('mux')} />
-          <PresetButton label="4:1 MUX" onClick={() => loadPreset('mux4')} />
-          <PresetButton label="2-4 Decoder" onClick={() => loadPreset('decoder')} />
-          <PresetButton label="3-8 Decoder" onClick={() => loadPreset('decoder38')} />
-          <PresetButton label="1-4 Demux" onClick={() => loadPreset('demux14')} />
-          <PresetButton label="4-2 Encoder" onClick={() => loadPreset('encoder42')} />
-          <PresetButton label="Priority Encoder" onClick={() => loadPreset('priority-encoder')} />
-          <PresetButton label="2-bit Comparator" onClick={() => loadPreset('comparator2')} />
-          <PresetButton label="4-bit Parity Gen" onClick={() => loadPreset('parity4')} />
-          <PresetButton label="SR Latch (NOR)" onClick={() => loadPreset('sr-latch')} />
-          <PresetButton label="Gated SR Latch" onClick={() => loadPreset('gated-sr-latch')} />
-          <PresetButton label="D Latch" onClick={() => loadPreset('d-latch')} />
-          <PresetButton label="D Flip-Flop (M-S)" onClick={() => loadPreset('d-flip-flop')} />
-          <PresetButton label="JK Flip-Flop (M-S)" onClick={() => loadPreset('jk-flip-flop')} />
-          <PresetButton label="T Flip-Flop" onClick={() => loadPreset('t-flip-flop')} />
-          <button
-            onClick={clearCanvas}
-            className="mt-2 w-full rounded-md border border-red-900/50 bg-red-950/30 px-3 py-1.5 text-xs font-semibold text-red-400 transition-colors hover:bg-red-950/60"
-          >
+        </section>
+
+        {/* ---------- Footer: pinned at the bottom, always visible ---------- */}
+        <div className="ll-sidebar-footer">
+          <button onClick={clearCanvas} className="ll-clear-btn">
             Clear Canvas
           </button>
         </div>
       </aside>
 
+      {sidebarOpen && (
+        <div className="ll-sidebar-backdrop" onClick={() => setSidebarOpen(false)} />
+      )}
+
       {/* ================= Main column ================= */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Toolbar */}
         <header className="flex h-12 shrink-0 items-center gap-3 border-b border-[#334155] bg-[#0F172A] px-4">
+          {/* Only shown below 900px (CSS): opens the sidebar as a drawer */}
+          <button
+            type="button"
+            className="ll-menu-btn"
+            aria-label="Toggle components sidebar"
+            onClick={() => setSidebarOpen(o => !o)}
+          >
+            ☰
+          </button>
           <span className="text-xs font-semibold text-slate-400">
             {nodes.length} components · {wires.length} wires
           </span>
@@ -1132,15 +1151,19 @@ export default function App() {
 // ============================================================
 // Palette / preset buttons
 // ============================================================
-function PaletteButton({ label, onClick, accent }) {
+// Sidebar buttons — text never wraps (ellipsis is only a safety net; long
+// gate labels get the `compact` class, which drops the font to 11px).
+function PaletteButton({ label, onClick, accent, compact, wide }) {
   return (
     <button
+      type="button"
       onClick={onClick}
+      title={label}
       className={
-        'mb-1.5 w-full rounded-md border px-3 py-2 text-left text-xs font-semibold transition-all active:scale-[0.98] ' +
-        (accent
-          ? 'border-cyan-900/60 bg-cyan-950/20 text-cyan-300 hover:border-cyan-600 hover:bg-cyan-950/40'
-          : 'border-[#334155] bg-[#1E293B] text-slate-300 hover:border-cyan-700 hover:text-cyan-300')
+        'll-pal-btn' +
+        (accent ? ' ll-pal-btn-accent' : '') +
+        (compact ? ' ll-pal-btn-compact' : '') +
+        (wide ? ' ll-span-2' : '')
       }
     >
       {label}
@@ -1151,8 +1174,10 @@ function PaletteButton({ label, onClick, accent }) {
 function PresetButton({ label, onClick }) {
   return (
     <button
+      type="button"
       onClick={onClick}
-      className="mb-1.5 w-full rounded-md border border-[#334155] bg-[#1E293B] px-3 py-2 text-left text-xs font-semibold text-slate-300 transition-all hover:border-cyan-700 hover:text-cyan-300 active:scale-[0.98]"
+      title={label}
+      className="ll-preset-btn"
     >
       {label}
     </button>
