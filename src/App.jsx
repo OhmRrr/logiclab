@@ -4,6 +4,7 @@ import {
   GATE_DEFS, TWO_INPUT_GATES, simulate, generateTruthTable, withPersistedValues,
 } from './simulator.js';
 import { PRESETS } from './presets.js';
+import { explainCircuit } from './circuitExplainer.js';
 
 // ============================================================
 // Constants
@@ -54,10 +55,14 @@ function portPos(node, port, isOutput) {
   const isIO = node.type === 'INPUT' || node.type === 'OUTPUT';
   const w = isIO ? IO_W : GATE_W;
   const h = isIO ? IO_H : GATE_H;
+  const def = GATE_DEFS[node.type];
   if (isOutput) {
+    // Multi-output cells (HA / FA) expose port 0 at 30% and port 1 at 70% height.
+    if (def && def.outputs === 2) {
+      return { x: node.x + w, y: node.y + (port === 0 ? h * 0.3 : h * 0.7) };
+    }
     return { x: node.x + w, y: node.y + h / 2 };
   }
-  const def = GATE_DEFS[node.type];
   const n = def ? def.inputs : 1;
   if (n === 1) return { x: node.x, y: node.y + h / 2 };
   if (n === 2) {
@@ -177,6 +182,64 @@ function GateBody({ type, w, h, selected }) {
   const sw = 1.5;
   const common = { fill, stroke, strokeWidth: sw };
 
+  // ---------- Half / Full-adder cells: IEEE box with Σ ----------
+  if (type === 'HA' || type === 'FA') {
+    return (
+      <g>
+        <rect x={10} y={4} width={w - 20} height={h - 8} rx={6} {...common} className="gate-shape" />
+        <line x1={30} y1={4} x2={30} y2={h - 4} stroke={stroke} strokeWidth={1} opacity={0.6} />
+        <line x1={60} y1={4} x2={60} y2={h - 4} stroke={stroke} strokeWidth={1} opacity={0.6} />
+      </g>
+    );
+  }
+
+  // ---------- Schmitt trigger: buffer triangle with hysteresis symbol ----------
+  if (type === 'SCHMITT') {
+    const tri = 'M 14 ' + (h * 0.08) + ' L ' + (w - 34) + ' ' + (h / 2) +
+      ' L 14 ' + (h * 0.92) + ' Z';
+    return (
+      <g>
+        <path d={tri} {...common} className="gate-shape" />
+        <path d="M 40 30 h 16 v 8 h -24 v 8 h 16" fill="none" stroke={stroke} strokeWidth={1.4} className="gate-shape" />
+      </g>
+    );
+  }
+
+  // ---------- Tri-state buffer: buffer triangle + EN pin from below ----------
+  if (type === 'TRI' || type === 'TG') {
+    const tri = type === 'TRI'
+      ? 'M 14 ' + (h * 0.08) + ' L ' + (w - 30) + ' ' + (h / 2) + ' L 14 ' + (h * 0.92) + ' Z'
+      : null;
+    return (
+      <g>
+        {type === 'TRI' ? (
+          <path d={tri} {...common} className="gate-shape" />
+        ) : (
+          <g>
+            {/* transmission gate: two opposing triangles */}
+            <path d={'M 18 14 L 54 ' + (h / 2) + ' L 18 ' + (h - 14) + ' Z'} {...common} className="gate-shape" />
+            <path d={'M 86 14 L 50 ' + (h / 2) + ' L 86 ' + (h - 14) + ' Z'} {...common} className="gate-shape" />
+          </g>
+        )}
+        <circle cx={w - 24} cy={h / 2} r={4} fill="none" stroke={stroke} strokeWidth={1.2} />
+      </g>
+    );
+  }
+
+  // ---------- Open-collector inverter: buffer triangle with diamond mark ----------
+  if (type === 'OC') {
+    const tri = 'M 14 ' + (h * 0.08) + ' L ' + (w - 32) + ' ' + (h / 2) +
+      ' L 14 ' + (h * 0.92) + ' Z';
+    return (
+      <g>
+        <path d={tri} {...common} className="gate-shape" />
+        {/* open-collector / open-drain diamond with underline */}
+        <path d={'M ' + (w - 26) + ' ' + (h / 2 - 8) + ' l 8 8 l -8 8 l -8 -8 Z'} fill="none" stroke={stroke} strokeWidth={1.4} className="gate-shape" />
+        <line x1={w - 38} y1={h / 2 + 2} x2={w - 14} y2={h / 2 + 2} stroke={stroke} strokeWidth={1.2} />
+      </g>
+    );
+  }
+
   if (type === 'NOT' || type === 'BUFFER') {
     const tri = 'M 14 ' + (h * 0.08) + ' L ' + (w - 34) + ' ' + (h / 2) +
       ' L 14 ' + (h * 0.92) + ' Z';
@@ -190,7 +253,7 @@ function GateBody({ type, w, h, selected }) {
     );
   }
 
-  if (type === 'AND' || type === 'NAND') {
+  if (type === 'AND' || type === 'NAND' || type === 'AND3' || type === 'AND4' || type === 'NAND3') {
     const bodyW = w - 30;
     const r = h / 2;
     const d = 'M 14 6 L ' + (14 + bodyW - r) + ' 6 A ' + r + ' ' + r +
@@ -198,15 +261,16 @@ function GateBody({ type, w, h, selected }) {
     return (
       <g>
         <path d={d} {...common} className="gate-shape" />
-        {type === 'NAND' && (
+        {(type === 'NAND' || type === 'NAND3') && (
           <circle cx={16 + bodyW} cy={h / 2} r={6} {...common} className="gate-shape" />
         )}
       </g>
     );
   }
 
-  // OR / NOR / XOR / XNOR shield shape
-  const backOffset = (type === 'XOR' || type === 'XNOR') ? 26 : 14;
+  // OR / NOR / XOR / XNOR / OR3 / OR4 / XOR3 / PARITY / NOR3 shield shape
+  const isXorFamily = type === 'XOR' || type === 'XNOR' || type === 'XOR3' || type === 'PARITY';
+  const backOffset = isXorFamily ? 26 : 14;
   const bodyW = w - 30;
   const tipX = backOffset + bodyW - 6;
   const d = 'M ' + backOffset + ' 6 Q ' + (backOffset + bodyW * 0.55) + ' 6, ' + tipX + ' ' + (h / 2) +
@@ -217,10 +281,10 @@ function GateBody({ type, w, h, selected }) {
   return (
     <g>
       <path d={d} {...common} className="gate-shape" />
-      {(type === 'XOR' || type === 'XNOR') && (
+      {isXorFamily && (
         <path d={backArc} fill="none" stroke={stroke} strokeWidth={sw} className="gate-shape" />
       )}
-      {type === 'NOR' && (
+      {(type === 'NOR' || type === 'NOR3') && (
         <circle cx={tipX + 9} cy={h / 2} r={6} {...common} className="gate-shape" />
       )}
     </g>
@@ -335,30 +399,65 @@ function CircuitNode({ node, selected, signal, onToggleInput, onPortDown, onSele
 
   // ----- Logic gates -----
   const nIn = def.inputs;
+  const nOut = def.outputs;
   const label = GATE_DEFS[node.type].label;
+  // Input pin Y for 1..4 inputs (2-input gates use the classic 30%/70% spacing)
+  const inY = (p) => {
+    if (nIn === 1) return h / 2;
+    if (nIn === 2) return p === 0 ? h * 0.3 : h * 0.7;
+    return (h / (nIn + 1)) * (p + 1);
+  };
+  const outY = (p) => (nOut === 2 ? (p === 0 ? h * 0.3 : h * 0.7) : h / 2);
+  const isBox = node.type === 'HA' || node.type === 'FA';
   return (
     <g transform={'translate(' + node.x + ',' + node.y + ')'}>
       {nIn >= 1 && (
         <Port nodeId={node.id} portIndex={0} dir="in"
-          cx={0} cy={nIn === 2 ? h * 0.3 : h / 2}
+          cx={0} cy={inY(0)}
           fill={selected ? '#22D3EE' : '#475569'} onPortDown={onPortDown} />
       )}
-      {nIn === 2 && (
+      {nIn >= 2 && (
         <Port nodeId={node.id} portIndex={1} dir="in"
-          cx={0} cy={h * 0.7}
+          cx={0} cy={inY(1)}
+          fill={selected ? '#22D3EE' : '#475569'} onPortDown={onPortDown} />
+      )}
+      {nIn >= 3 && (
+        <Port nodeId={node.id} portIndex={2} dir="in"
+          cx={0} cy={inY(2)}
+          fill={selected ? '#22D3EE' : '#475569'} onPortDown={onPortDown} />
+      )}
+      {nIn >= 4 && (
+        <Port nodeId={node.id} portIndex={3} dir="in"
+          cx={0} cy={inY(3)}
           fill={selected ? '#22D3EE' : '#475569'} onPortDown={onPortDown} />
       )}
       <g className="gate gate-hitbox"
         onPointerDown={(e) => { if (e.pointerType === 'mouse' && e.button !== 0) return; e.stopPropagation(); e.preventDefault(); capturePointer(e); onSelect(node.id, e); }}>
         <GateBody type={node.type} w={w} h={h} selected={selected} />
-        <text x={w / 2 - 6} y={h / 2 + 5} fill="#CBD5E1" fontSize={12} fontWeight={700}
-          textAnchor="middle" fontFamily="Inter, sans-serif" style={{ pointerEvents: 'none' }}>
-          {label}
-        </text>
+        {isBox ? (
+          <g style={{ pointerEvents: 'none' }}>
+            {/* IEEE distinctive-shape style for half/full-adder cells: rectangle with Σ / label */}
+            <text x={w / 2} y={h / 2 - 4} fill="#CBD5E1" fontSize={12} fontWeight={700}
+              textAnchor="middle" fontFamily="Inter, sans-serif">Σ</text>
+            <text x={w / 2} y={h / 2 + 14} fill="#94A3B8" fontSize={9} fontWeight={700}
+              textAnchor="middle" fontFamily="JetBrains Mono, monospace">{label} · CO</text>
+          </g>
+        ) : (
+          <text x={w / 2 - 6} y={h / 2 + 5} fill="#CBD5E1" fontSize={nIn > 2 ? 10 : 12} fontWeight={700}
+            textAnchor="middle" fontFamily="Inter, sans-serif" style={{ pointerEvents: 'none' }}>
+            {label}
+          </text>
+        )}
       </g>
-      {/* output port */}
-      <Port nodeId={node.id} portIndex={0} dir="out" cx={w} cy={h / 2}
-        fill={active ? '#22D3EE' : '#475569'} onPortDown={onPortDown} />
+      {/* enable / output pins */}
+      {nOut >= 1 && (
+        <Port nodeId={node.id} portIndex={0} dir="out" cx={w} cy={outY(0)}
+          fill={active ? '#22D3EE' : '#475569'} onPortDown={onPortDown} />
+      )}
+      {nOut === 2 && (
+        <Port nodeId={node.id} portIndex={1} dir="out" cx={w} cy={outY(1)}
+          fill={active ? '#22D3EE' : '#475569'} onPortDown={onPortDown} />
+      )}
     </g>
   );
 }
@@ -371,6 +470,7 @@ export default function App() {
   const [wires, setWires] = useState([]);
   const [selectedId, setSelectedId] = useState(null);
   const [panelOpen, setPanelOpen] = useState(true);
+  const [explainOpen, setExplainOpen] = useState(false);
   const [pendingWire, setPendingWire] = useState(null); // {from, fromPort, fromDir, pointerId}
   const [mousePos, setMousePos] = useState({ x: 0, y: 0 });
   const [drag, setDrag] = useState(null); // {id, dx, dy, pointerId}
@@ -423,6 +523,12 @@ export default function App() {
     return generateTruthTable(nodes, wires);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [structureKey]);
+
+  // ---------- "Explain this circuit" (computed only while the box is open) ----------
+  const explanation = useMemo(() => {
+    if (!explainOpen) return null;
+    return explainCircuit(nodes, wires, truthTable);
+  }, [explainOpen, nodes, wires, truthTable]);
 
   // ---------- Canvas mouse helpers ----------
   // Screen (client) point -> world point, inverting translate(pan) then scale(zoom).
@@ -790,6 +896,24 @@ export default function App() {
           <PaletteButton label="XOR"  onClick={() => addComponent('XOR')} />
           <PaletteButton label="XNOR" onClick={() => addComponent('XNOR')} />
           <PaletteButton label="BUFFER" onClick={() => addComponent('BUFFER')} />
+          <PaletteButton label="AND3" onClick={() => addComponent('AND3')} />
+          <PaletteButton label="AND4" onClick={() => addComponent('AND4')} />
+          <PaletteButton label="OR3"  onClick={() => addComponent('OR3')} />
+          <PaletteButton label="OR4"  onClick={() => addComponent('OR4')} />
+          <PaletteButton label="NAND3" onClick={() => addComponent('NAND3')} />
+          <PaletteButton label="NOR3" onClick={() => addComponent('NOR3')} />
+          <PaletteButton label="XOR3" onClick={() => addComponent('XOR3')} />
+          <PaletteButton label="PARITY (4-in)" onClick={() => addComponent('PARITY')} />
+
+          <div className="mb-2 mt-4 px-1 text-[10px] font-bold uppercase tracking-widest text-slate-500">
+            Special outputs & cells
+          </div>
+          <PaletteButton label="TRI-STATE BUF" onClick={() => addComponent('TRI')} />
+          <PaletteButton label="OPEN-COLLECTOR" onClick={() => addComponent('OC')} />
+          <PaletteButton label="SCHMITT TRIGGER" onClick={() => addComponent('SCHMITT')} />
+          <PaletteButton label="TRANSMISSION GATE" onClick={() => addComponent('TG')} />
+          <PaletteButton label="HALF-ADDER CELL" onClick={() => addComponent('HA')} />
+          <PaletteButton label="FULL-ADDER CELL" onClick={() => addComponent('FA')} />
 
           <div className="mb-2 mt-4 px-1 text-[10px] font-bold uppercase tracking-widest text-slate-500">
             I/O
@@ -804,9 +928,24 @@ export default function App() {
           </div>
           <PresetButton label="Half Adder" onClick={() => loadPreset('half-adder')} />
           <PresetButton label="Full Adder" onClick={() => loadPreset('full-adder')} />
-          <PresetButton label="SR Latch" onClick={() => loadPreset('sr-latch')} />
+          <PresetButton label="Half Subtractor" onClick={() => loadPreset('half-subtractor')} />
+          <PresetButton label="Full Subtractor" onClick={() => loadPreset('full-subtractor')} />
+          <PresetButton label="4-bit Ripple Adder" onClick={() => loadPreset('rca4')} />
           <PresetButton label="2:1 MUX" onClick={() => loadPreset('mux')} />
+          <PresetButton label="4:1 MUX" onClick={() => loadPreset('mux4')} />
           <PresetButton label="2-4 Decoder" onClick={() => loadPreset('decoder')} />
+          <PresetButton label="3-8 Decoder" onClick={() => loadPreset('decoder38')} />
+          <PresetButton label="1-4 Demux" onClick={() => loadPreset('demux14')} />
+          <PresetButton label="4-2 Encoder" onClick={() => loadPreset('encoder42')} />
+          <PresetButton label="Priority Encoder" onClick={() => loadPreset('priority-encoder')} />
+          <PresetButton label="2-bit Comparator" onClick={() => loadPreset('comparator2')} />
+          <PresetButton label="4-bit Parity Gen" onClick={() => loadPreset('parity4')} />
+          <PresetButton label="SR Latch (NOR)" onClick={() => loadPreset('sr-latch')} />
+          <PresetButton label="Gated SR Latch" onClick={() => loadPreset('gated-sr-latch')} />
+          <PresetButton label="D Latch" onClick={() => loadPreset('d-latch')} />
+          <PresetButton label="D Flip-Flop (M-S)" onClick={() => loadPreset('d-flip-flop')} />
+          <PresetButton label="JK Flip-Flop (M-S)" onClick={() => loadPreset('jk-flip-flop')} />
+          <PresetButton label="T Flip-Flop" onClick={() => loadPreset('t-flip-flop')} />
           <button
             onClick={clearCanvas}
             className="mt-2 w-full rounded-md border border-red-900/50 bg-red-950/30 px-3 py-1.5 text-xs font-semibold text-red-400 transition-colors hover:bg-red-950/60"
@@ -829,6 +968,17 @@ export default function App() {
             </span>
           )}
           <div className="ml-auto flex items-center gap-2">
+            <button
+              onClick={() => setExplainOpen(o => !o)}
+              className={
+                'rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors ' +
+                (explainOpen
+                  ? 'border-cyan-600 bg-cyan-950/40 text-cyan-300'
+                  : 'border-[#334155] bg-[#1E293B] text-slate-300 hover:border-cyan-600 hover:text-cyan-300')
+              }
+            >
+              {explainOpen ? 'Hide Explanation' : 'Explain this circuit'}
+            </button>
             <button
               onClick={() => setPanelOpen(o => !o)}
               className="rounded-md border border-[#334155] bg-[#1E293B] px-3 py-1.5 text-xs font-semibold text-slate-300 transition-colors hover:border-cyan-600 hover:text-cyan-300"
@@ -971,7 +1121,7 @@ export default function App() {
 
           {/* ---------- Analysis panel ---------- */}
           {panelOpen && (
-            <AnalysisPanel table={truthTable} />
+            <AnalysisPanel table={truthTable} explanation={explanation} />
           )}
         </div>
       </div>
@@ -1037,13 +1187,21 @@ function NodeLayer({ nodes, sim, selectedId, onSelect, onPortDown, onToggleInput
 // ============================================================
 // Analysis panel — truth table + SOP expressions
 // ============================================================
-function AnalysisPanel({ table }) {
+function AnalysisPanel({ table, explanation }) {
   if (table.overflow) {
     return (
       <aside className="panel-enter w-72 shrink-0 overflow-y-auto border-l border-[#334155] bg-[#0F172A] p-4 thin-scroll">
         <div className="text-xs font-semibold text-amber-400">
           Too many inputs — truth table supports up to 4 (16 rows).
         </div>
+        {explanation && (
+          <div className="mt-3 rounded-md border border-cyan-900/60 bg-cyan-950/20 p-3">
+            <div className="mb-1 text-xs font-bold text-cyan-300">{explanation.title}</div>
+            {explanation.lines.map((line, i) => (
+              <p key={i} className="mb-1.5 text-[11px] leading-relaxed text-slate-300">{line}</p>
+            ))}
+          </div>
+        )}
       </aside>
     );
   }
@@ -1060,6 +1218,15 @@ function AnalysisPanel({ table }) {
           Auto-generated · Minimal SOP
         </div>
       </div>
+
+      {explanation && (
+        <div className="border-b border-[#334155] bg-cyan-950/10 p-3">
+          <div className="mb-1 text-xs font-bold text-cyan-300">{explanation.title}</div>
+          {explanation.lines.map((line, i) => (
+            <p key={i} className="mb-1.5 text-[11px] leading-relaxed text-slate-300">{line}</p>
+          ))}
+        </div>
+      )}
 
       {!hasCircuit && (
         <div className="p-4 text-xs text-slate-500">
