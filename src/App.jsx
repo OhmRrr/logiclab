@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 
 import {
-  GATE_DEFS, TWO_INPUT_GATES, simulate, generateTruthTable, withPersistedValues,
+  GATE_DEFS, simulate, generateTruthTable, withPersistedValues,
 } from './simulator.js';
 import { PRESETS } from './presets.js';
 
@@ -143,7 +143,7 @@ function CircuitNode({ node, selected, signal, onToggleInput, onPortDown, onPort
     const knobX = node.state ? 22 : 4;
     return (
       <g transform={'translate(' + node.x + ',' + node.y + ')'}>
-        <g className="gate-hitbox" onMouseDown={(e) => { e.stopPropagation(); onSelect(node.id, e); }}>
+        <g className="gate-hitbox" onMouseDown={(e) => { e.stopPropagation(); e.preventDefault(); onSelect(node.id, e); }}>
           <rect width={w} height={h} rx={10}
             fill="#1E293B"
             stroke={selected ? '#22D3EE' : '#334155'}
@@ -164,10 +164,10 @@ function CircuitNode({ node, selected, signal, onToggleInput, onPortDown, onPort
             style={{ pointerEvents: 'none' }}>{node.state ? '1' : '0'}</text>
         </g>
         {/* output port */}
-        <circle className="port" cx={w} cy={h / 2} r={5}
+        <circle data-port={node.id + ':0'} className="port" cx={w} cy={h / 2} r={12}
           fill={active ? '#22D3EE' : '#475569'}
           stroke="#0B1120" strokeWidth={1.5}
-          onMouseDown={(e) => { e.stopPropagation(); onPortDown(node.id, 0, true, e); }} />
+          onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); e.currentTarget.setPointerCapture(e.pointerId); onPortDown(node.id, 0, true, e); }} />
       </g>
     );
   }
@@ -176,11 +176,11 @@ function CircuitNode({ node, selected, signal, onToggleInput, onPortDown, onPort
   if (node.type === 'OUTPUT') {
     return (
       <g transform={'translate(' + node.x + ',' + node.y + ')'}>
-        <circle className="port" cx={0} cy={h / 2} r={5}
+        <circle data-port={node.id + ':0'} className="port" cx={0} cy={h / 2} r={12}
           fill={active ? '#22D3EE' : '#475569'}
           stroke="#0B1120" strokeWidth={1.5}
-          onMouseDown={(e) => { e.stopPropagation(); onPortUp(node.id, 0, e); }} />
-        <g className="gate-hitbox" onMouseDown={(e) => { e.stopPropagation(); onSelect(node.id, e); }}>
+          onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); e.currentTarget.setPointerCapture(e.pointerId); onPortUp(node.id, 0, e); }} />
+        <g className="gate-hitbox" onMouseDown={(e) => { e.stopPropagation(); e.preventDefault(); onSelect(node.id, e); }}>
           <rect x={10} width={w - 10} height={h} rx={10}
             fill="#1E293B"
             stroke={selected ? '#22D3EE' : '#334155'}
@@ -203,21 +203,23 @@ function CircuitNode({ node, selected, signal, onToggleInput, onPortDown, onPort
   }
 
   // ----- Logic gates -----
+  // Guard: if node.type is invalid, return nothing (should never happen)
+  if (!def) return null;
   const nIn = def.inputs;
-  const label = GATE_DEFS[node.type].label;
+  const label = def.label;
   return (
     <g transform={'translate(' + node.x + ',' + node.y + ')'}>
       {nIn >= 1 && (
-        <circle className="port" cx={0} cy={nIn === 2 ? h * 0.3 : h / 2} r={5}
+        <circle data-port={node.id + ':0'} className="port" cx={0} cy={nIn === 2 ? h * 0.3 : h / 2} r={12}
           fill={selected ? '#22D3EE' : '#475569'} stroke="#0B1120" strokeWidth={1.5}
-          onMouseDown={(e) => { e.stopPropagation(); onPortUp(node.id, 0, e); }} />
+          onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); e.currentTarget.setPointerCapture(e.pointerId); onPortUp(node.id, 0, e); }} />
       )}
       {nIn === 2 && (
-        <circle className="port" cx={0} cy={h * 0.7} r={5}
+        <circle data-port={node.id + ':1'} className="port" cx={0} cy={h * 0.7} r={7}
           fill={selected ? '#22D3EE' : '#475569'} stroke="#0B1120" strokeWidth={1.5}
-          onMouseDown={(e) => { e.stopPropagation(); onPortUp(node.id, 1, e); }} />
+          onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); e.currentTarget.setPointerCapture(e.pointerId); onPortUp(node.id, 1, e); }} />
       )}
-      <g className="gate-hitbox" onMouseDown={(e) => { e.stopPropagation(); onSelect(node.id, e); }}>
+      <g className="gate-hitbox" onMouseDown={(e) => { e.stopPropagation(); e.preventDefault(); onSelect(node.id, e); }}>
         <GateBody type={node.type} w={w} h={h} selected={selected} />
         <text x={w / 2 - 6} y={h / 2 + 5} fill="#CBD5E1" fontSize={12} fontWeight={700}
           textAnchor="middle" fontFamily="Inter, sans-serif" style={{ pointerEvents: 'none' }}>
@@ -225,9 +227,9 @@ function CircuitNode({ node, selected, signal, onToggleInput, onPortDown, onPort
         </text>
       </g>
       {/* output port */}
-      <circle className="port" cx={w} cy={h / 2} r={5}
+      <circle data-port={node.id + ':0'} className="port" cx={w} cy={h / 2} r={12}
         fill={active ? '#22D3EE' : '#475569'} stroke="#0B1120" strokeWidth={1.5}
-        onMouseDown={(e) => { e.stopPropagation(); onPortDown(node.id, 0, true, e); }} />
+        onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); e.currentTarget.setPointerCapture(e.pointerId); onPortDown(node.id, 0, true, e); }} />
     </g>
   );
 }
@@ -347,7 +349,7 @@ export default function App() {
     setPendingWire(null);
   }, [pendingWire, wires]);
 
-  // ---------- Global mouse handlers ----------
+  // ---------- Global pointer handlers (Bug 2 fix: reliable drag-and-drop via elementFromPoint) ----------
   useEffect(() => {
     const onMove = (e) => {
       const p = getSvgPoint(e.clientX, e.clientY);
@@ -359,19 +361,38 @@ export default function App() {
             : n
         ));
       }
+      if (pendingWire) {
+        setMousePos(p);
+      }
     };
-    const onUp = () => {
+    const onUp = (e) => {
       setDrag(null);
-      setPendingWire(null);
+      if (pendingWire) {
+        // Bug 2: use elementFromPoint to find target port, NOT event target
+        // Ports have data-port="nodeId:portIndex" where nodeId is the node.id
+        const el = document.elementFromPoint(e.clientX, e.clientY);
+        const portEl = el?.closest('[data-port]');
+        if (portEl) {
+          const [targetId, targetPortIdx] = portEl.dataset.port.split(':');
+          // targetId is the INPUT node's id like "in_3" or "g_5" for gate inputs
+          handlePortUp(targetId, Number(targetPortIdx));
+        } else {
+          setPendingWire(null);
+        }
+      } else {
+        setPendingWire(null);
+      }
       setPanning(null);
     };
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
     return () => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
     };
-  }, [drag, getSvgPoint]);
+  }, [drag, pendingWire, getSvgPoint, handlePortUp]);
 
   const handleCanvasMouseDown = useCallback((e) => {
     // middle button or empty-space left click pans
@@ -541,8 +562,9 @@ export default function App() {
               ref={svgRef}
               className="absolute inset-0 h-full w-full"
               style={{ cursor: panning ? 'grabbing' : 'default' }}
-              onMouseDown={handleCanvasMouseDown}
+              onMouseDown={(e) => { e.preventDefault(); handleCanvasMouseDown(e); }}
               onWheel={handleWheel}
+              onPointerDown={(e) => { e.preventDefault(); }}
             >
               <defs>
                 <pattern id={gridPatternId} width={GRID} height={GRID} patternUnits="userSpaceOnUse">

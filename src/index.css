@@ -1,8 +1,8 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
-
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
 
 :root {
   color-scheme: dark;
@@ -81,4 +81,19 @@ html, body, #root {
 /* ---------- Grid dot pattern (drawn in canvas SVG) ---------- */
 .canvas-grid {
   pointer-events: none;
+}
+
+/* ---------- Bug 1 fix: no text selection during drag ---------- */
+.svg-content, .port, .wire, .gate-hitbox, text, .wire-label, .switch-knob {
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+}
+
+/* ---------- Bug 2 fix: prevent-click-stealers & hit-area ---------- */
+.gate-shape, .switch-knob, .wire-label, text {
+  pointer-events: none;
+}
+.gate-hitbox, .port, .wire, .wire-label {
+  pointer-events: all;
 }
