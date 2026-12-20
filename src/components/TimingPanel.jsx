@@ -1,275 +1,189 @@
-import React, { useRef, useEffect, useCallback } from 'react';
+// ============================================================
+// TimingPanel — waveform/timing diagram for clocked circuits.
+// Renders the last N (default 16) clock cycles as SVG traces,
+// one row per signal: CLK first, then inputs, then outputs/state.
+//
+// RING BUFFER CONTRACT (maintained by App.jsx):
+//
+//   App keeps a ring buffer of snapshots pushed once per simulation
+//   tick (clock edge). Each snapshot has the shape produced by
+//   engineAdapter.createSnapshot():
+//
+//     {
+//       clock:   0|1,                // clock level this tick
+//       inputs:  { [inputNodeId]: 0|1, ... },
+//       outputs: { [outputNodeId]: 0|1, ... },
+//       cycle:   number,             // monotonically increasing tick id
+//     }
+//
+//   The buffer holds at most `maxCycles` entries (FIFO: new snapshots
+//   pushed onto the end, oldest dropped from the front). The panel
+//   renders them left→right oldest→newest.
+//
+//   Signal names displayed are derived from the circuit node labels via
+//   the optional `signalNames` prop: { [nodeId]: label }.
+//
+//   A circuit is considered "clocked" when at least one INPUT node's
+//   label matches /clk/i (see engineAdapter.findClockNodes) — the App
+//   should only push snapshots for such circuits.
+// ============================================================
 
-/**
- * TimingPanel - Waveform/timing diagram for clocked circuits
- *
- * Last N clock cycles as SVG traces, one row per signal (CLK, inputs, outputs/state)
- * Cyan traces on dark, rising/falling edges crisp.
- *
- * Ring Buffer Contract (from App.jsx):
- *   The TimingPanel expects a ring buffer of snapshots prop, e.g.:
- *   snapshots: [
- *     { clock: 0, inputs: {in_1: 0, in_2: 1}, outputs: {led_1: 1}, cycle: 0 },
- *     { clock: 1, inputs: {in_1: 0, in_2: 1}, outputs: {led_1: 0}, cycle: 1 },
- *     ...
- *   ]
- *   maxCycles: 16 (default)
- *
- * Snapshot format from engineAdapter.createSnapshot():
- *   { clock: 0|1, inputs: {id: val}, outputs: {id: val}, cycle: number }
- */
+import { PanelShell, EmptyHint } from './TruthTablePanel.jsx';
 
-const MAX_CYCLE_DISPLAY = 16;
+const ROW_H = 30;          // px per signal row
+const LABEL_W = 64;        // px reserved for signal name column
+const HALF_TICK = 14;      // px per half clock cycle
+const TOP_PAD = 8;
+const BOT_PAD = 8;
 
-/**
- * Format a binary value to display
- */
-function formatSignalValue(val) {
-  return val === 1 ? 'H' : 'L';
+// Step-path builder for a square digital waveform.
+// values: array of 0|1 sampled every HALF_TICK px.
+function wavePath(values, x0, yBase) {
+  if (values.length === 0) return '';
+  const seg = [];
+  let prev = values[0];
+  let y = prev === 1 ? yBase - ROW_H * 0.62 : yBase;
+  seg.push('M ' + x0 + ' ' + y);
+  for (let i = 1; i < values.length; i++) {
+    const x = x0 + i * HALF_TICK;
+    if (values[i] !== prev) {
+      // vertical edge — crisp, no rounding
+      seg.push('L ' + x + ' ' + y);
+      y = values[i] === 1 ? yBase - ROW_H * 0.62 : yBase;
+      seg.push('L ' + x + ' ' + y);
+      prev = values[i];
+    } else {
+      seg.push('L ' + x + ' ' + y);
+    }
+  }
+  const xEnd = x0 + values.length * HALF_TICK;
+  seg.push('L ' + xEnd + ' ' + y);
+  return seg.join(' ');
 }
 
-/**
- * TimingPanel component
- */
-export default function TimingPanel({ snapshots, maxCycles = MAX_CYCLE_DISPLAY }) {
-  if (!snapshots || snapshots.length === 0) {
+export default function TimingPanel({ snapshots, signalNames, maxCycles = 16 }) {
+  const hasData = Array.isArray(snapshots) && snapshots.length > 0;
+
+  if (!hasData) {
     return (
-      <div className="rounded-lg border border-[#334155] bg-[#0F172A] p-4">
-        <div className="text-sm font-semibold text-slate-300 mb-2">Timing Diagram</div>
-        <div className="text-xs text-slate-500">
-          Build a clocked circuit to see the timing diagram.
-        </div>
-      </div>
+      <PanelShell title="Timing" subtitle="Last 16 clock cycles">
+        <EmptyHint text="Timing capture starts automatically for clocked circuits (an input labelled CLK)." />
+      </PanelShell>
     );
   }
 
-  // Take last maxCycles snapshots
-  const displaySnapshots = snapshots.slice(-maxCycles);
+  // Newest last; trim to the last maxCycles entries.
+  const snaps = snapshots.slice(-maxCycles);
 
-  // Collect all signal IDs: CLK first, then inputs, then outputs
-  // Extract unique signal IDs from all snapshots
-  const allSignalIds = new Set();
-  const signalOrder = []; // Ordered list preserving first-seen order
+  // ---- Collect ordered signal rows: CLK, inputs, outputs ----
+  const rows = [];
+  const seen = new Set();
 
-  // Always add CLK if present
-  const hasClk = displaySnapshots.some(s => s.inputs && s.inputs['clk'] !== undefined);
-
-  if (hasClk) {
-    allSignalIds.add('clk');
-    signalOrder.push('clk');
-  }
-
-  // Add inputs
-  if (displaySnapshots[0] && displaySnapshots[0].inputs) {
-    Object.keys(displaySnapshots[0].inputs).forEach(key => {
-      if (!allSignalIds.has(key)) {
-        allSignalIds.add(key);
-        signalOrder.push(key);
-      }
-    });
-  }
-
-  // Add outputs
-  if (displaySnapshots[0] && displaySnapshots[0].outputs) {
-    Object.keys(displaySnapshots[0].outputs).forEach(key => {
-      if (!allSignalIds.has(key)) {
-        allSignalIds.add(key);
-        signalOrder.push(key);
-      }
-    });
-  }
-
-  // Build trace data: for each signal, array of {clockIndex, value}
-  const traces = [];
-
-  signalOrder.forEach(signalId => {
-    const trace = [];
-    displaySnapshots.forEach((snap, idx) => {
-      let val = 0;
-      if (signalId === 'clk') {
-        val = snap.clock;
-      } else if (snap.inputs && snap.inputs[signalId] !== undefined) {
-        val = snap.inputs[signalId];
-      } else if (snap.outputs && snap.outputs[signalId] !== undefined) {
-        val = snap.outputs[signalId];
-      }
-      trace.push({ cycleIdx: idx, value: val });
-    });
-    traces.push({ signalId, trace });
+  // CLK row first (drives everything)
+  const firstIn = snaps[0].inputs || {};
+  Object.keys(firstIn).forEach(id => {
+    if (/clk/i.test((signalNames && signalNames[id]) || id) && !seen.has(id)) {
+      seen.add(id);
+      rows.push({ id, kind: 'clk' });
+    }
   });
 
+  // Inputs (non-clk)
+  Object.keys(firstIn).forEach(id => {
+    if (!seen.has(id)) {
+      seen.add(id);
+      rows.push({ id, kind: 'in' });
+    }
+  });
+
+  // Outputs
+  const firstOut = snaps[0].outputs || {};
+  Object.keys(firstOut).forEach(id => {
+    if (!seen.has(id)) {
+      seen.add(id);
+      rows.push({ id, kind: 'out' });
+    }
+  });
+
+  const traceW = snaps.length * HALF_TICK;
+  const svgW = LABEL_W + traceW + 8;
+  const svgH = TOP_PAD + rows.length * ROW_H + BOT_PAD;
+
   return (
-    <div className="rounded-lg border border-[#334155] bg-[#0F172A] overflow-hidden">
-      <div className="border-b border-[#334155] px-4 py-3 flex items-center justify-between">
-        <div className="text-sm font-bold text-white">Timing Diagram</div>
-        <div className="text-[10px] font-medium uppercase tracking-widest text-cyan-400/70">
-          {Math.min(displaySnapshots.length, maxCycles)} Cycles
-        </div>
-      </div>
-
-      <div className="p-4 overflow-x-auto">
-        <svg className="w-full h-64" aria-label="Timing diagram waveform">
-          <g className="timing-grid">
-            {/* Grid background */}
-            <rect
-              width={MAX_CYCLE_DISPLAY * 8 + 40}
-              height={signalOrder.length * 16 + 32}
-              fill="none"
+    <PanelShell
+      title="Timing"
+      subtitle={'Last ' + snaps.length + ' clock cycles'}
+    >
+      <div className="overflow-x-auto pb-1">
+        <svg width={svgW} height={svgH} className="block" role="img"
+          aria-label="Timing diagram of recent clock cycles">
+          {/* Cycle gridlines every full cycle (2 half-ticks) */}
+          {Array.from({ length: Math.floor(snaps.length / 2) + 1 }).map((_, g) => (
+            <line key={'grid' + g}
+              x1={LABEL_W + g * 2 * HALF_TICK}
+              y1={TOP_PAD}
+              x2={LABEL_W + g * 2 * HALF_TICK}
+              y2={svgH - BOT_PAD}
               stroke="#1E293B"
-              strokeWidth={1}
+              strokeWidth="1"
             />
-
-            {/* X-axis grid lines (cycle markers) */}
-            {displaySnapshots.slice(0, maxCycles).map((_, idx) => (
-              <line
-                key={idx}
-                x1={40 + idx * 8}
-                y1={8}
-                x2={40 + idx * 8}
-                y2={8 + signalOrder.length * 16}
-                stroke="#1E293B"
-                strokeWidth={1}
-                opacity={0.3}
-              />
-            ))}
-
-            {/* Y-axis grid lines */}
-            {signalOrder.map((signalId, sigIdx) => (
-              <line
-                key={sigIdx}
-                x1={40}
-                y1={24 + sigIdx * 16}
-                x2={40 + maxCycles * 8 + 8}
-                y2={24 + sigIdx * 16}
-                stroke="#1E293B"
-                strokeWidth={1}
-                opacity={0.3}
-              />
-            ))}
-
-            {/* Signal traces */}
-            {traces.map((trace, sigIdx) => {
-              const points = trace.trace.map((point, tIdx) => {
-                const x = 40 + point.cycleIdx * 8 + 4; // offset for line width
-                const y = 24 + sigIdx * 16 + 8; // center of cell
-                return { x, y, value: point.value };
-              });
-
-              // Draw the trace line
-              const pathData = points
-                .map((p, i) => {
-                  if (i === 0) return `M ${p.x} ${p.y}`;
-                  // Check if value changed (edge)
-                  const prevVal = points[i - 1].value;
-                  const currVal = p.value;
-                  const edgeClass = prevVal !== currVal ? ' edge' : '';
-                  return `L ${p.x} ${p.y}`;
-                })
-                .join(' ');
-
-              // Determine the base color based on signal type
-              let baseClass;
-              if (trace.signalId === 'clk') {
-                baseClass = 'trace-clk';
-              } else if (trace.signalId.startsWith('in_')) {
-                baseClass = 'trace-input';
-              } else {
-                baseClass = 'trace-output';
-              }
-
-              return (
-                <path
-                  key={trace.signalId}
-                  d={pathData}
-                  stroke={trace.signalId === 'clk' ? '#22D3EE' : '#60A5FA'}
-                  strokeWidth={trace.signalId === 'clk' ? 2 : 1.5}
-                  fill="none"
-                  className={`${baseClass}${trace.trace.length > 0 ? '' : ' hidden'} transition-opacity 150`}
-                />
-              );
-            })}
-
-            {/* Edge highlights - crisp rising/falling edges */}
-            {traces.map((trace, sigIdx) => {
-              const points = trace.trace;
-              if (points.length < 2) return null;
-
-              // Find edges (value changes)
-              const edges = [];
-              for (let i = 1; i < points.length; i++) {
-                const prevVal = points[i - 1].value;
-                const currVal = points[i].value;
-                if (prevVal !== currVal) {
-                  edges.push({
-                    cycleIdx: points[i].cycleIdx,
-                    x: 40 + points[i].cycleIdx * 8 + 4,
-                    y: 24 + sigIdx * 16 + 8,
-                    isRising: currVal === 1,
-                  });
-                }
-              }
-
-              if (edges.length === 0) return null;
-
-              // Draw edge ticks
-              const edgeColor = trace.signalId === 'clk' ? '#22D3EE' : '#3B82F6';
-
-              return edges.map((edge, edgeIdx) => (
-                <g key={`edge-${trace.signalId}-${edgeIdx}`}>
-                  <line
-                    x1={edge.x - 3}
-                    y1={edge.y - 4}
-                    x2={edge.x + 3}
-                    y2={edge.y + 4}
-                    stroke={edgeColor}
-                    strokeWidth={2}
-                    opacity={0.8}
-                  />
-                  <line
-                    x1={edge.x - 3}
-                    y1={edge.y + 4}
-                    x2={edge.x + 3}
-                    y2={edge.y - 4}
-                    stroke={edgeColor}
-                    strokeWidth={2}
-                    opacity={0.8}
-                  />
-                </g>
-              ));
-            })}
-          </g>
-        </svg>
-
-        {/* Y-axis labels (signal names) */}
-        <div className="absolute left-4 top-1/2 -translate-y-1/2 text-[10px] font-medium text-slate-400">
-          {signalOrder.map((signalId, idx) => {
-            // Determine label
-            let label;
-            if (signalId === 'clk') {
-              label = 'CLK';
-            } else if (signalId.startsWith('in_')) {
-              label = signalId.replace('in_', '').toUpperCase();
-            } else {
-              label = signalId.replace('out_', '').toUpperCase();
-            }
-            return <span key={idx} className="block mb-2">{label}</span>;
-          })}
-        </div>
-
-        {/* X-axis labels (cycle numbers) */}
-        <div className="absolute bottom-0 left-1/2 -translate-x-1/2 text-[9px] font-medium text-slate-400 w-full">
-          {displaySnapshots.slice(0, maxCycles).map((_, idx) => (
-            <span key={idx} className="block text-right mr-1">
-              {idx + 1}
-            </span>
           ))}
-        </div>
 
-        {/* Reduced motion note */}
-        <div className="absolute right-2 bottom-2 text-[9px] text-slate-500">
-          {displaySnapshots.length <= 1 ? '' : 'Click inputs to toggle'}
-        </div>
+          {rows.map((row, ri) => {
+            const yBase = TOP_PAD + ri * ROW_H + ROW_H - 6;
+            const x0 = LABEL_W;
+
+            // Sampled value list for this signal across snapshots
+            const values = snaps.map(s => {
+              if (row.kind === 'clk') return s.clock ? 1 : 0;
+              if (row.kind === 'in') return (s.inputs && s.inputs[row.id]) ? 1 : 0;
+              return (s.outputs && s.outputs[row.id]) ? 1 : 0;
+            });
+
+            const isClk = row.kind === 'clk';
+            const label = (signalNames && signalNames[row.id]) || row.id;
+
+            return (
+              <g key={row.id}>
+                {/* Row separator */}
+                {ri > 0 && (
+                  <line x1={0} y1={TOP_PAD + ri * ROW_H} x2={svgW} y2={TOP_PAD + ri * ROW_H}
+                    stroke="#1E293B" strokeWidth="1" />
+                )}
+                {/* Signal label */}
+                <text x={8} y={yBase - ROW_H * 0.28}
+                  fill={isClk ? '#22D3EE' : row.kind === 'in' ? '#94A3B8' : '#6EE7B7'}
+                  fontSize="10" fontWeight="600"
+                  fontFamily="JetBrains Mono, monospace">
+                  {label}
+                </text>
+                {/* Waveform trace */}
+                <path
+                  d={wavePath(values, x0, yBase)}
+                  fill="none"
+                  stroke={isClk ? '#22D3EE' : row.kind === 'in' ? '#64748B' : '#34D399'}
+                  strokeWidth={isClk ? 1.6 : 1.4}
+                  strokeLinejoin="miter"
+                  strokeLinecap="square"
+                  className={isClk ? 'timing-clk' : 'timing-signal'}
+                />
+              </g>
+            );
+          })}
+        </svg>
       </div>
-    </div>
+
+      <div className="mt-2 flex items-center gap-4 text-[10px] text-slate-500">
+        <span className="flex items-center gap-1.5">
+          <span className="inline-block h-0.5 w-4 bg-[#22D3EE]"></span> CLK
+        </span>
+        <span className="flex items-center gap-1.5">
+          <span className="inline-block h-0.5 w-4 bg-[#64748B]"></span> Inputs
+        </span>
+        <span className="flex items-center gap-1.5">
+          <span className="inline-block h-0.5 w-4 bg-[#34D399]"></span> Outputs
+        </span>
+      </div>
+    </PanelShell>
   );
 }

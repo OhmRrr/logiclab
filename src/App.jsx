@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 
 import {
-  GATE_DEFS, simulate, generateTruthTable, withPersistedValues,
+  GATE_DEFS, TWO_INPUT_GATES, simulate, generateTruthTable, withPersistedValues,
 } from './simulator.js';
 import { PRESETS } from './presets.js';
 
@@ -38,6 +38,18 @@ function snap(v) {
   return Math.round(v / GRID) * GRID;
 }
 
+// Capture the pointer on the element that started a drag. Keeps pointermove /
+// pointerup flowing while the cursor is outside that element. Safe to call
+// even when capture is unavailable (the window-level listeners still work).
+function capturePointer(e) {
+  try {
+    const el = e.currentTarget;
+    if (el && el.setPointerCapture) el.setPointerCapture(e.pointerId);
+  } catch {
+    // ignore: unsupported pointer id
+  }
+}
+
 function portPos(node, port, isOutput) {
   const isIO = node.type === 'INPUT' || node.type === 'OUTPUT';
   const w = isIO ? IO_W : GATE_W;
@@ -53,6 +65,36 @@ function portPos(node, port, isOutput) {
   }
   const step = h / (n + 1);
   return { x: node.x, y: node.y + step * (port + 1) };
+}
+
+// Hit-test the DOM at a viewport point and return the port under it:
+// { nodeId, port, dir } or null. Every port carries data-port="nodeId:portIndex"
+// and data-port-dir="in"|"out".
+function portAtPoint(clientX, clientY) {
+  const read = (el) => {
+    if (!el || !el.closest) return null;
+    const portEl = el.closest('[data-port]');
+    if (!portEl) return null;
+    const raw = portEl.getAttribute('data-port') || '';
+    const sep = raw.lastIndexOf(':');
+    if (sep < 0) return null;
+    return {
+      nodeId: raw.slice(0, sep),
+      port: Number(raw.slice(sep + 1)),
+      dir: portEl.getAttribute('data-port-dir'),
+    };
+  };
+  const top = read(document.elementFromPoint(clientX, clientY));
+  if (top) return top;
+  // Fallback: scan the stack in case another element painted over the port
+  if (document.elementsFromPoint) {
+    const stack = document.elementsFromPoint(clientX, clientY);
+    for (let i = 0; i < stack.length; i++) {
+      const hit = read(stack[i]);
+      if (hit) return hit;
+    }
+  }
+  return null;
 }
 
 // Cubic Bézier path between two points (horizontal tangent style)
@@ -124,34 +166,63 @@ function GateBody({ type, w, h, selected }) {
 }
 
 // ============================================================
+// Port — 12px hit circle around a 5px visible dot.
+// data-port="nodeId:portIndex" + data-port-dir="in"|"out" let the drag
+// logic hit-test drops with document.elementFromPoint on pointerup and
+// accept the drop only when the target is the opposite type.
+// Pressing a port starts a WIRE drag (never a node move): the handler
+// stops propagation so the gate body underneath does not start dragging,
+// captures the pointer even if the cursor leaves the port, and bubbles
+// nothing to the canvas.
+// ============================================================
+function Port({ nodeId, portIndex, dir, cx, cy, fill, onPortDown }) {
+  const portId = nodeId + ':' + portIndex;
+  return (
+    <g
+      className="port"
+      data-port={portId}
+      data-port-dir={dir}
+      transform={'translate(' + cx + ',' + cy + ')'}
+      onPointerDown={(e) => {
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        e.stopPropagation();
+        e.preventDefault();
+        capturePointer(e);
+        if (onPortDown) onPortDown(portId, e);
+      }}
+    >
+      <circle className="port-hit" r={12} fill="transparent" />
+      <circle className="port-dot" r={5} fill={fill} stroke="#0B1120" strokeWidth={1.5} />
+    </g>
+  );
+}
+
+// ============================================================
 // Node renderer (gates + input switches + output LEDs)
 // ============================================================
-function CircuitNode({ node, selected, signal, onToggleInput, onPortDown, onPortUp, onSelect, onDelete }) {
+function CircuitNode({ node, selected, signal, onToggleInput, onPortDown, onSelect }) {
   const isIO = node.type === 'INPUT' || node.type === 'OUTPUT';
   const w = isIO ? IO_W : GATE_W;
   const h = isIO ? IO_H : GATE_H;
   const def = GATE_DEFS[node.type];
   const active = signal === 1;
 
-  const handleDelete = (e) => {
-    e.stopPropagation();
-    onDelete(node.id);
-  };
-
   // ----- INPUT switch -----
   if (node.type === 'INPUT') {
     const knobX = node.state ? 22 : 4;
     return (
       <g transform={'translate(' + node.x + ',' + node.y + ')'}>
-        <g className="gate-hitbox" onMouseDown={(e) => { e.stopPropagation(); e.preventDefault(); onSelect(node.id, e); }}>
+        <g className="gate gate-hitbox"
+          onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); capturePointer(e); onSelect(node.id, e); }}>
           <rect width={w} height={h} rx={10}
             fill="#1E293B"
             stroke={selected ? '#22D3EE' : '#334155'}
             strokeWidth={1.5}
             className="gate-shape" />
           <text x={12} y={h / 2 + 5} fill="#94A3B8" fontSize={13} fontWeight={600}
-            fontFamily="JetBrains Mono, monospace">{node.label}</text>
-          <g onClick={(e) => { e.stopPropagation(); onToggleInput(node.id); }}
+            fontFamily="JetBrains Mono, monospace"
+            style={{ pointerEvents: 'none' }}>{node.label}</text>
+          <g onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); onToggleInput(node.id); }}
             style={{ cursor: 'pointer' }}>
             <rect x={64} y={h / 2 - 12} width={44} height={24} rx={12}
               fill={node.state ? '#164E63' : '#0F172A'}
@@ -164,10 +235,8 @@ function CircuitNode({ node, selected, signal, onToggleInput, onPortDown, onPort
             style={{ pointerEvents: 'none' }}>{node.state ? '1' : '0'}</text>
         </g>
         {/* output port */}
-        <circle data-port={node.id + ':0'} className="port" cx={w} cy={h / 2} r={12}
-          fill={active ? '#22D3EE' : '#475569'}
-          stroke="#0B1120" strokeWidth={1.5}
-          onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); e.currentTarget.setPointerCapture(e.pointerId); onPortDown(node.id, 0, true, e); }} />
+        <Port nodeId={node.id} portIndex={0} dir="out" cx={w} cy={h / 2}
+          fill={active ? '#22D3EE' : '#475569'} onPortDown={onPortDown} />
       </g>
     );
   }
@@ -176,11 +245,8 @@ function CircuitNode({ node, selected, signal, onToggleInput, onPortDown, onPort
   if (node.type === 'OUTPUT') {
     return (
       <g transform={'translate(' + node.x + ',' + node.y + ')'}>
-        <circle data-port={node.id + ':0'} className="port" cx={0} cy={h / 2} r={12}
-          fill={active ? '#22D3EE' : '#475569'}
-          stroke="#0B1120" strokeWidth={1.5}
-          onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); e.currentTarget.setPointerCapture(e.pointerId); onPortUp(node.id, 0, e); }} />
-        <g className="gate-hitbox" onMouseDown={(e) => { e.stopPropagation(); e.preventDefault(); onSelect(node.id, e); }}>
+        <g className="gate gate-hitbox"
+          onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); capturePointer(e); onSelect(node.id, e); }}>
           <rect x={10} width={w - 10} height={h} rx={10}
             fill="#1E293B"
             stroke={selected ? '#22D3EE' : '#334155'}
@@ -198,28 +264,30 @@ function CircuitNode({ node, selected, signal, onToggleInput, onPortDown, onPort
             fontWeight={700} fontFamily="JetBrains Mono, monospace"
             style={{ pointerEvents: 'none' }}>{active ? '1' : '0'}</text>
         </g>
+        {/* input port — rendered last so its hit area sits on top of the body */}
+        <Port nodeId={node.id} portIndex={0} dir="in" cx={0} cy={h / 2}
+          fill={active ? '#22D3EE' : '#475569'} onPortDown={onPortDown} />
       </g>
     );
   }
 
   // ----- Logic gates -----
-  // Guard: if node.type is invalid, return nothing (should never happen)
-  if (!def) return null;
   const nIn = def.inputs;
-  const label = def.label;
+  const label = GATE_DEFS[node.type].label;
   return (
     <g transform={'translate(' + node.x + ',' + node.y + ')'}>
       {nIn >= 1 && (
-        <circle data-port={node.id + ':0'} className="port" cx={0} cy={nIn === 2 ? h * 0.3 : h / 2} r={12}
-          fill={selected ? '#22D3EE' : '#475569'} stroke="#0B1120" strokeWidth={1.5}
-          onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); e.currentTarget.setPointerCapture(e.pointerId); onPortUp(node.id, 0, e); }} />
+        <Port nodeId={node.id} portIndex={0} dir="in"
+          cx={0} cy={nIn === 2 ? h * 0.3 : h / 2}
+          fill={selected ? '#22D3EE' : '#475569'} onPortDown={onPortDown} />
       )}
       {nIn === 2 && (
-        <circle data-port={node.id + ':1'} className="port" cx={0} cy={h * 0.7} r={7}
-          fill={selected ? '#22D3EE' : '#475569'} stroke="#0B1120" strokeWidth={1.5}
-          onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); e.currentTarget.setPointerCapture(e.pointerId); onPortUp(node.id, 1, e); }} />
+        <Port nodeId={node.id} portIndex={1} dir="in"
+          cx={0} cy={h * 0.7}
+          fill={selected ? '#22D3EE' : '#475569'} onPortDown={onPortDown} />
       )}
-      <g className="gate-hitbox" onMouseDown={(e) => { e.stopPropagation(); e.preventDefault(); onSelect(node.id, e); }}>
+      <g className="gate gate-hitbox"
+        onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); capturePointer(e); onSelect(node.id, e); }}>
         <GateBody type={node.type} w={w} h={h} selected={selected} />
         <text x={w / 2 - 6} y={h / 2 + 5} fill="#CBD5E1" fontSize={12} fontWeight={700}
           textAnchor="middle" fontFamily="Inter, sans-serif" style={{ pointerEvents: 'none' }}>
@@ -227,9 +295,8 @@ function CircuitNode({ node, selected, signal, onToggleInput, onPortDown, onPort
         </text>
       </g>
       {/* output port */}
-      <circle data-port={node.id + ':0'} className="port" cx={w} cy={h / 2} r={12}
-        fill={active ? '#22D3EE' : '#475569'} stroke="#0B1120" strokeWidth={1.5}
-        onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); e.currentTarget.setPointerCapture(e.pointerId); onPortDown(node.id, 0, true, e); }} />
+      <Port nodeId={node.id} portIndex={0} dir="out" cx={w} cy={h / 2}
+        fill={active ? '#22D3EE' : '#475569'} onPortDown={onPortDown} />
     </g>
   );
 }
@@ -242,9 +309,9 @@ export default function App() {
   const [wires, setWires] = useState([]);
   const [selectedId, setSelectedId] = useState(null);
   const [panelOpen, setPanelOpen] = useState(true);
-  const [pendingWire, setPendingWire] = useState(null); // {from, fromPort}
+  const [pendingWire, setPendingWire] = useState(null); // {from, fromPort, fromDir, pointerId}
   const [mousePos, setMousePos] = useState({ x: 0, y: 0 });
-  const [drag, setDrag] = useState(null); // {id, dx, dy}
+  const [drag, setDrag] = useState(null); // {id, dx, dy, pointerId}
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [panning, setPanning] = useState(null); // {startX, startY, panX, panY}
 
@@ -313,94 +380,124 @@ export default function App() {
     setSelectedId(node.id);
   }, [pan]);
 
-  // ---------- Node selection + drag ----------
-  const handleNodeSelect = useCallback((id) => {
-    setSelectedId(id);
-  }, []);
+  // Always-fresh pending wire for pointerup hit-testing
+  const pendingWireRef = useRef(null);
+  useEffect(() => { pendingWireRef.current = pendingWire; }, [pendingWire]);
 
-  const handleNodeMouseDown = useCallback((id, e) => {
+  // ---------- Node move drag (Pointer Events + capture) ----------
+  // Started ONLY by the gate body (never by a port). Ports stop propagation
+  // so the two drag types can never run at the same time.
+  const handleNodePointerDown = useCallback((id, e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
     const node = nodes.find(n => n.id === id);
     if (!node) return;
     const p = getSvgPoint(e.clientX, e.clientY);
-    setDrag({ id, dx: p.x - node.x, dy: p.y - node.y });
+    setPendingWire(null);
+    setPanning(null);
+    setDrag({ id, dx: p.x - node.x, dy: p.y - node.y, pointerId: e.pointerId });
     setSelectedId(id);
   }, [nodes, getSvgPoint]);
 
-  // ---------- Wire creation: output port -> drag -> input port ----------
-  const handlePortDown = useCallback((nodeId, port, isOutput, e) => {
-    if (!isOutput) return;
-    setPendingWire({ from: nodeId, fromPort: port });
-    const p = getSvgPoint(e.clientX, e.clientY);
-    setMousePos(p);
+  // ---------- Wire drag: works in both directions ----------
+  // portId is "nodeId:portIndex"; the direction comes from data-port-dir on
+  // the port element that was pressed ("out" or "in").
+  const startWireDrag = useCallback((portId, e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const sep = portId.lastIndexOf(':');
+    const nodeId = portId.slice(0, sep);
+    const portIndex = Number(portId.slice(sep + 1));
+    let dir = 'out';
+    try {
+      dir = (e.currentTarget && e.currentTarget.getAttribute('data-port-dir')) || 'out';
+    } catch {
+      dir = 'out';
+    }
+    setDrag(null);
+    setPanning(null);
+    setSelectedId(null);
+    setPendingWire({ from: nodeId, fromPort: portIndex, fromDir: dir, pointerId: e.pointerId });
+    setMousePos(getSvgPoint(e.clientX, e.clientY));
   }, [getSvgPoint]);
 
-  const handlePortUp = useCallback((nodeId, port) => {
-    if (!pendingWire) return;
-    if (pendingWire.from === nodeId) return; // no self-loop
-    // prevent duplicate wires
-    const dup = wires.some(w => w.from === pendingWire.from && w.to === nodeId && w.toPort === port);
-    if (dup) { setPendingWire(null); return; }
+  // Resolve the port under the cursor at drop time and validate the pair.
+  // A wire is always stored output -> input regardless of which end was dragged.
+  const completeWireDrag = useCallback((clientX, clientY) => {
+    const pw = pendingWireRef.current;
+    if (!pw) return;
+    setPendingWire(null);
+    const hit = portAtPoint(clientX, clientY);
+    if (!hit) return;                                  // dropped on empty canvas
+    if (hit.dir === pw.fromDir) return;                // both outputs or both inputs
+    if (hit.nodeId === pw.from) return;                // no self-loop
+    const outSide = pw.fromDir === 'out'
+      ? { nodeId: pw.from, port: pw.fromPort }
+      : { nodeId: hit.nodeId, port: hit.port };
+    const inSide = pw.fromDir === 'out'
+      ? { nodeId: hit.nodeId, port: hit.port }
+      : { nodeId: pw.from, port: pw.fromPort };
+    if (wires.some(w => w.from === outSide.nodeId && w.to === inSide.nodeId && w.toPort === inSide.port)) return;
     setWires(prev => prev.concat([{
       id: 'w_' + idCounter.current,
-      from: pendingWire.from, fromPort: pendingWire.fromPort,
-      to: nodeId, toPort: port,
+      from: outSide.nodeId, fromPort: outSide.port,
+      to: inSide.nodeId, toPort: inSide.port,
     }]));
     idCounter.current += 1;
-    setPendingWire(null);
-  }, [pendingWire, wires]);
+  }, [wires]);
 
-  // ---------- Global pointer handlers (Bug 2 fix: reliable drag-and-drop via elementFromPoint) ----------
+  // ---------- Window-level drag listeners ----------
+  // While a node drag, wire drag, or pan is active we listen on the window so
+  // the drag keeps receiving pointermove / pointerup even if the pointer
+  // capture target is re-rendered or the cursor leaves the element entirely.
   useEffect(() => {
+    if (!pendingWire && !drag && !panning) return;
     const onMove = (e) => {
       const p = getSvgPoint(e.clientX, e.clientY);
-      setMousePos(p);
-      if (drag) {
+      if (pendingWire && pendingWire.pointerId === e.pointerId) setMousePos(p);
+      if (drag && drag.pointerId === e.pointerId) {
         setNodes(prev => prev.map(n =>
           n.id === drag.id
             ? { ...n, x: snap(p.x - drag.dx), y: snap(p.y - drag.dy) }
             : n
         ));
       }
-      if (pendingWire) {
-        setMousePos(p);
+      if (panning && panning.pointerId === e.pointerId) {
+        setPan({
+          x: panning.panX + (e.clientX - panning.startX),
+          y: panning.panY + (e.clientY - panning.startY),
+        });
       }
     };
     const onUp = (e) => {
-      setDrag(null);
-      if (pendingWire) {
-        // Bug 2: use elementFromPoint to find target port, NOT event target
-        // Ports have data-port="nodeId:portIndex" where nodeId is the node.id
-        const el = document.elementFromPoint(e.clientX, e.clientY);
-        const portEl = el?.closest('[data-port]');
-        if (portEl) {
-          const [targetId, targetPortIdx] = portEl.dataset.port.split(':');
-          // targetId is the INPUT node's id like "in_3" or "g_5" for gate inputs
-          handlePortUp(targetId, Number(targetPortIdx));
-        } else {
-          setPendingWire(null);
-        }
-      } else {
-        setPendingWire(null);
+      if (pendingWire && pendingWire.pointerId === e.pointerId) {
+        completeWireDrag(e.clientX, e.clientY);
       }
+      if (drag && drag.pointerId === e.pointerId) setDrag(null);
+      if (panning && panning.pointerId === e.pointerId) setPanning(null);
+    };
+    const onCancel = () => {
+      setPendingWire(null);
+      setDrag(null);
       setPanning(null);
     };
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
-    window.addEventListener('pointercancel', onUp);
+    window.addEventListener('pointercancel', onCancel);
     return () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('pointercancel', onUp);
+      window.removeEventListener('pointercancel', onCancel);
     };
-  }, [drag, pendingWire, getSvgPoint, handlePortUp]);
+  }, [pendingWire, drag, panning, getSvgPoint, completeWireDrag]);
 
-  const handleCanvasMouseDown = useCallback((e) => {
-    // middle button or empty-space left click pans
-    if (e.button === 1 || e.button === 0) {
-      setSelectedId(null);
-      setPendingWire(null);
-      setPanning({ startX: e.clientX, startY: e.clientY, panX: pan.x, panY: pan.y });
-    }
+  const handleCanvasPointerDown = useCallback((e) => {
+    // left or middle button on empty canvas starts panning
+    if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return;
+    e.preventDefault();
+    capturePointer(e);
+    setSelectedId(null);
+    setPendingWire(null);
+    setDrag(null);
+    setPanning({ startX: e.clientX, startY: e.clientY, panX: pan.x, panY: pan.y, pointerId: e.pointerId });
   }, [pan]);
 
   const handleWheel = useCallback((e) => {
@@ -557,14 +654,13 @@ export default function App() {
 
         <div className="relative flex min-h-0 flex-1">
           {/* ---------- Canvas ---------- */}
-          <div className="relative min-w-0 flex-1">
+          <div className="canvas-wrap relative min-w-0 flex-1">
             <svg
               ref={svgRef}
-              className="absolute inset-0 h-full w-full"
+              className="canvas-surface absolute inset-0 h-full w-full"
               style={{ cursor: panning ? 'grabbing' : 'default' }}
-              onMouseDown={(e) => { e.preventDefault(); handleCanvasMouseDown(e); }}
+              onPointerDown={handleCanvasPointerDown}
               onWheel={handleWheel}
-              onPointerDown={(e) => { e.preventDefault(); }}
             >
               <defs>
                 <pattern id={gridPatternId} width={GRID} height={GRID} patternUnits="userSpaceOnUse">
@@ -603,23 +699,27 @@ export default function App() {
                       d={d}
                       fill="none"
                       strokeWidth={selectedId === w.id ? 3 : 2}
-                      className={sig ? 'wire-active wire-glow-transition' : 'wire-inactive wire-glow-transition'}
+                      className={(sig ? 'wire wire-active wire-glow-transition' : 'wire wire-inactive wire-glow-transition')}
                       markerEnd={sig ? 'url(#arrowActive)' : 'url(#arrowInactive)'}
-                      style={{ cursor: 'pointer' }}
-                      onClick={(e) => { e.stopPropagation(); selectWire(w.id); }}
+                      onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); selectWire(w.id); }}
                     />
                   );
                 })}
 
-                {/* Pending wire preview */}
+                {/* Pending wire preview — anchored at the port the drag started from */}
                 {pendingWire && (() => {
                   const fromNode = nodes.find(n => n.id === pendingWire.from);
                   if (!fromNode) return null;
-                  const p1 = portPos(fromNode, pendingWire.fromPort, true);
-                  const d = wirePath(p1.x, p1.y, mousePos.x, mousePos.y);
+                  const fromOut = pendingWire.fromDir !== 'in';
+                  const anchor = portPos(fromNode, pendingWire.fromPort, fromOut);
+                  const d = fromOut
+                    ? wirePath(anchor.x, anchor.y, mousePos.x, mousePos.y)
+                    : wirePath(mousePos.x, mousePos.y, anchor.x, anchor.y);
                   return (
                     <path d={d} fill="none" stroke="#22D3EE" strokeWidth={2}
-                      strokeDasharray="6 4" opacity={0.7} />
+                      strokeDasharray="6 4" opacity={0.7}
+                      markerEnd="url(#arrowActive)"
+                      className="wire-preview" style={{ pointerEvents: 'none' }} />
                   );
                 })()}
 
@@ -628,10 +728,8 @@ export default function App() {
                   nodes={nodes}
                   sim={sim}
                   selectedId={selectedId}
-                  onSelect={handleNodeSelect}
-                  onNodeDown={handleNodeMouseDown}
-                  onPortDown={handlePortDown}
-                  onPortUp={handlePortUp}
+                  onSelect={handleNodePointerDown}
+                  onPortDown={startWireDrag}
                   onToggleInput={toggleInput}
                   onDelete={deleteNode}
                 />
@@ -646,7 +744,7 @@ export default function App() {
                     Click a component in the sidebar to place it
                   </div>
                   <div className="mt-1 text-xs text-slate-600">
-                    Drag from an output port ● to an input port ● to wire components
+                    Drag between an output port ● and an input port ● to wire components
                   </div>
                 </div>
               </div>
@@ -696,7 +794,7 @@ function PresetButton({ label, onClick }) {
 // ============================================================
 // Node layer — renders each node as explicit JSX (no .map on grid)
 // ============================================================
-function NodeLayer({ nodes, sim, selectedId, onSelect, onNodeDown, onPortDown, onPortUp, onToggleInput, onDelete }) {
+function NodeLayer({ nodes, sim, selectedId, onSelect, onPortDown, onToggleInput, onDelete }) {
   // We intentionally iterate the *live* node list (circuit contents are
   // dynamic), but every element is rendered through the explicit
   // CircuitNode component — there is no grid of mapped cells.
@@ -708,9 +806,8 @@ function NodeLayer({ nodes, sim, selectedId, onSelect, onNodeDown, onPortDown, o
           node={n}
           selected={selectedId === n.id}
           signal={sim.values[n.id]}
-          onSelect={onNodeDown}
+          onSelect={onSelect}
           onPortDown={onPortDown}
-          onPortUp={onPortUp}
           onToggleInput={onToggleInput}
           onDelete={onDelete}
         />

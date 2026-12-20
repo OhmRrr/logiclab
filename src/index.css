@@ -46,6 +46,32 @@ html, body, #root {
   animation: ledPulse 1.6s ease-in-out infinite;
 }
 
+/* ---------- Drawing-app feel: nothing on the canvas is selectable ---------- */
+.canvas-wrap,
+.canvas-surface,
+.gate,
+.port,
+.wire,
+.wire-preview {
+  user-select: none;
+  -webkit-user-select: none;
+  -moz-user-select: none;
+  touch-action: none;
+}
+
+.canvas-wrap {
+  -webkit-touch-callout: none;
+}
+
+/* Text inside gates and wire labels must never steal pointer hits */
+.gate text,
+.gate tspan,
+.wire-label {
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
 /* ---------- Gate hover ---------- */
 .gate-hitbox { cursor: grab; }
 .gate-hitbox:active { cursor: grabbing; }
@@ -62,9 +88,31 @@ html, body, #root {
   stroke: #22D3EE;
 }
 
-/* ---------- Port hover ---------- */
-.port { cursor: crosshair; transition: r 0.12s ease; }
-.port:hover { r: 7; }
+/* ---------- Ports: 12px radius hit area around a 5px visual dot ---------- */
+.port {
+  cursor: crosshair;
+  pointer-events: all;
+}
+.port-hit {
+  fill: transparent;
+  pointer-events: all;
+}
+.port-dot {
+  pointer-events: none;
+  transition: r 0.12s ease, stroke 0.12s ease;
+}
+.port:hover .port-dot {
+  r: 7;
+  stroke: #22D3EE;
+}
+
+/* ---------- Wires ---------- */
+.wire {
+  cursor: pointer;
+}
+.wire-preview {
+  pointer-events: none;
+}
 
 /* ---------- Toggle switch knob ---------- */
 .switch-knob { transition: transform 0.18s cubic-bezier(0.4, 0, 0.2, 1); }
@@ -81,19 +129,4 @@ html, body, #root {
 /* ---------- Grid dot pattern (drawn in canvas SVG) ---------- */
 .canvas-grid {
   pointer-events: none;
-}
-
-/* ---------- Bug 1 fix: no text selection during drag ---------- */
-.svg-content, .port, .wire, .gate-hitbox, text, .wire-label, .switch-knob {
-  user-select: none;
-  -webkit-user-select: none;
-  touch-action: none;
-}
-
-/* ---------- Bug 2 fix: prevent-click-stealers & hit-area ---------- */
-.gate-shape, .switch-knob, .wire-label, text {
-  pointer-events: none;
-}
-.gate-hitbox, .port, .wire, .wire-label {
-  pointer-events: all;
 }

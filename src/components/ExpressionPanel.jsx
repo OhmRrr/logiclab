@@ -1,71 +1,86 @@
-import React from 'react';
+// ============================================================
+// ExpressionPanel — minimal SOP Boolean expressions, live.
+// Expressions arrive from the simulator's Quine-McCluskey pass
+// via engineAdapter.getTruthTable() → table.expressions.
+//
+// Rendered as "Y = A·B̄ + Ā·B" using proper CSS overlines
+// (not strike-through or ¬ prefixes) so it reads like a textbook.
+//
+// sop = { terms: [[{ v, neg }...], ...], constant: 0|1 }
+// ============================================================
 
-// ExpressionPanel - Minimal SOP Boolean expression display
-// Computes from the truth table using Quine-McCluskey algorithm
-// Displays expressions like: Y = A·B + Ā·C̄
+import { PanelShell, EmptyHint } from './TruthTablePanel.jsx';
 
-export function formatSOPExpression(expr, outputLabel = 'Y') {
-  if (!expr || !expr.sop) {
-    return '—';
-  }
-
-  const sop = expr.sop;
-  if (sop.constant === 1) return '1';
-  if (sop.terms.length === 0) return '0';
-
-  const terms = sop.terms.map(term => {
-    if (!term || term.length === 0) return '1';
-    return term.map(lit => {
-      if (lit.neg) {
-        // Overline for negation
-        return (
-          <span key={lit.v} className="line-through font-bold text-cyan-200">
-            {lit.v}
-          </span>
-        );
-      }
-      return (
-        <span key={lit.v} className="font-bold text-cyan-200">
-          {lit.v}
+// One product term: literals joined by the middle-dot conjunction.
+function ProductTerm({ term }) {
+  if (!term || term.length === 0) return <span>1</span>;
+  return (
+    <span className="whitespace-nowrap">
+      {term.map((lit, i) => (
+        <span key={lit.v + '-' + i}>
+          {i > 0 && <span className="text-slate-500">·</span>}
+          {lit.neg ? (
+            <span className="sop-lit-neg">{lit.v}</span>
+          ) : (
+            <span className="sop-lit-pos">{lit.v}</span>
+          )}
         </span>
-      );
-    }).join('');
-  });
-
-  return terms.join(' + ');
+      ))}
+    </span>
+  );
 }
 
-export default function ExpressionPanel({ expressions, outputLabels }) {
-  if (!expressions || expressions.length === 0) {
+export default function ExpressionPanel({ table }) {
+  if (!table || table.overflow) {
     return (
-      <div className="rounded-lg border border-[#334155] bg-[#0F172A] p-4">
-        <div className="text-sm font-semibold text-slate-300 mb-2">Expression</div>
-        <div className="text-xs text-slate-500">
-          Compute SOP from truth table (supports up to 4 variables)
-        </div>
-      </div>
+      <PanelShell title="Expression" subtitle="Minimal SOP">
+        <EmptyHint text="Expressions are available for circuits with up to 4 inputs." />
+      </PanelShell>
+    );
+  }
+
+  const hasCircuit = table.inputs.length > 0 && table.outputs.length > 0;
+  if (!hasCircuit) {
+    return (
+      <PanelShell title="Expression" subtitle="Minimal SOP">
+        <EmptyHint text="Add at least one INPUT switch and one OUTPUT LED to compute expressions." />
+      </PanelShell>
     );
   }
 
   return (
-    <div className="rounded-lg border border-[#334155] bg-[#0F172A] p-4">
-      <div className="text-sm font-bold text-white mb-3">Expression</div>
-      {expressions.map((expr, idx) => {
-        const outputLabel = (outputLabels && outputLabels[idx]) || expr.label || 'Y';
-        return (
-          <div
-            key={expr.nodeId || expr.label || idx}
-            className="mb-3 last:mb-0"
-          >
-            <div className="text-[10px] font-bold uppercase tracking-widest text-slate-500 mb-1">
-              {outputLabel} = SOP
+    <PanelShell title="Expression" subtitle="Minimal SOP · Quine-McCluskey">
+      <div className="space-y-2">
+        {table.expressions.map(expr => (
+          <div key={expr.nodeId}
+            className="rounded-md border border-[#334155] bg-[#111C31] px-3 py-2.5 transition-colors duration-200">
+            <div className="mb-1 font-sans text-[10px] font-bold uppercase tracking-widest text-emerald-400/90">
+              {expr.label}
             </div>
-            <div className="font-mono text-sm leading-relaxed text-cyan-300 break-all">
-              {formatSOPExpression(expr.sop, outputLabel)}
+            <div className="font-mono text-[13px] leading-relaxed text-cyan-300">
+              <span className="text-slate-500">{expr.label}&nbsp;=&nbsp;</span>
+              <ExpressionBody sop={expr.sop} />
             </div>
           </div>
-        );
-      })}
-    </div>
+        ))}
+      </div>
+    </PanelShell>
+  );
+}
+
+function ExpressionBody({ sop }) {
+  if (!sop) return <span className="text-slate-600">—</span>;
+  if (sop.constant === 1) return <span className="text-emerald-300">1</span>;
+  if (sop.terms.length === 0) return <span className="text-slate-500">0</span>;
+
+  return (
+    <span>
+      {sop.terms.map((term, i) => (
+        <span key={i}>
+          {i > 0 && <span className="mx-1.5 text-amber-400/90">+</span>}
+          <ProductTerm term={term} />
+        </span>
+      ))}
+    </span>
   );
 }
