@@ -1,0 +1,84 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
+
+:root {
+  color-scheme: dark;
+}
+
+html, body, #root {
+  height: 100%;
+  margin: 0;
+  background: #0B1120;
+  overflow: hidden;
+}
+
+/* ---------- Custom scrollbar ---------- */
+.thin-scroll::-webkit-scrollbar { width: 8px; height: 8px; }
+.thin-scroll::-webkit-scrollbar-track { background: transparent; }
+.thin-scroll::-webkit-scrollbar-thumb {
+  background: #1E293B;
+  border-radius: 4px;
+}
+.thin-scroll::-webkit-scrollbar-thumb:hover { background: #334155; }
+
+/* ---------- Wire glow / signal styling ---------- */
+.wire-active {
+  stroke: #22D3EE;
+  filter: drop-shadow(0 0 4px #22D3EE);
+}
+.wire-inactive {
+  stroke: #475569;
+}
+
+.wire-glow-transition {
+  transition: stroke 0.25s ease, filter 0.25s ease, opacity 0.2s ease;
+}
+
+/* ---------- LED pulse ---------- */
+@keyframes ledPulse {
+  0%, 100% { filter: drop-shadow(0 0 4px #22D3EE); }
+  50% { filter: drop-shadow(0 0 10px #22D3EE); }
+}
+.led-on {
+  animation: ledPulse 1.6s ease-in-out infinite;
+}
+
+/* ---------- Gate hover ---------- */
+.gate-hitbox { cursor: grab; }
+.gate-hitbox:active { cursor: grabbing; }
+.gate-shape {
+  transition: filter 0.2s ease, stroke 0.2s ease;
+}
+.gate-hitbox:hover .gate-shape {
+  stroke: #22D3EE;
+  filter: drop-shadow(0 0 6px rgba(34, 211, 238, 0.35));
+}
+
+/* ---------- Selected gate ---------- */
+.gate-selected .gate-shape {
+  stroke: #22D3EE;
+}
+
+/* ---------- Port hover ---------- */
+.port { cursor: crosshair; transition: r 0.12s ease; }
+.port:hover { r: 7; }
+
+/* ---------- Toggle switch knob ---------- */
+.switch-knob { transition: transform 0.18s cubic-bezier(0.4, 0, 0.2, 1); }
+
+/* ---------- Panel slide ---------- */
+.panel-enter {
+  animation: slideIn 0.25s ease;
+}
+@keyframes slideIn {
+  from { opacity: 0; transform: translateX(16px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+/* ---------- Grid dot pattern (drawn in canvas SVG) ---------- */
+.canvas-grid {
+  pointer-events: none;
+}
