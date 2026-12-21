@@ -122,6 +122,8 @@ export const GEO = {
   floor: new THREE.PlaneGeometry(BENCH.w, BENCH.d).rotateX(-Math.PI / 2),
   // unit cylinder along +Y (radius 1, length 1): scaled to draw the wire preview
   unitWire: new THREE.CylinderGeometry(1, 1, 1, 6, 1),
+  // signal-pulse spark (pooled InstancedMesh in Sandbox3D)
+  spark: new THREE.SphereGeometry(0.085, 8, 6),
 };
 
 // ============================================================
@@ -149,6 +151,16 @@ export const MAT = {
   wireOn: new THREE.MeshStandardMaterial({
     color: '#0E7490', roughness: 0.6, metalness: 0.05, emissive: '#22D3EE', emissiveIntensity: 1.0,
   }),
+  // Temporarily swapped onto changed wires while a signal pulse runs. Their
+  // emissiveIntensity is ramped globally by the pulse driver (useFrame).
+  wirePulseOn: new THREE.MeshStandardMaterial({
+    color: '#0E7490', roughness: 0.6, metalness: 0.05, emissive: '#67E8F9', emissiveIntensity: 1.0,
+  }),
+  wirePulseOff: new THREE.MeshStandardMaterial({
+    color: '#334155', roughness: 0.7, metalness: 0.05, emissive: '#38BDF8', emissiveIntensity: 0.0,
+  }),
+  // spark travelling along a wire during a pulse (unlit, never tone-mapped)
+  spark: new THREE.MeshBasicMaterial({ color: '#A5F3FC', toneMapped: false }),
   preview: new THREE.MeshStandardMaterial({
     color: '#22D3EE', emissive: '#22D3EE', emissiveIntensity: 0.9, roughness: 0.5, metalness: 0.0,
     transparent: true, opacity: 0.9,
@@ -250,22 +262,29 @@ export function ioLabelTexture(kind, label) {
 }
 
 // ============================================================
-// Wires — a soft arc above the bench (endpoints share the curve helper
-// with the knife cutter so what you see is what gets cut).
+// Wires — a cubic Bézier that arches over the bench. The same curve feeds the
+// tube geometry, the knife cutter's screen-space polyline and the signal
+// pulses, so what you see is always what gets cut / lit.
 // ============================================================
+export const WIRE_ARCH_MAX = 0.6;     // world units: highest arch above the pins
+export const WIRE_TUBE_SEGMENTS = 20; // tube length subdivisions
+export const WIRE_RADIAL = 6;         // tube cross-section sides
+
 export function wireCurve(a, b) {
   const dx = b.x - a.x;
   const dz = b.z - a.z;
   const dist = Math.hypot(dx, dz);
-  const lift = Math.min(0.32 + dist * 0.1, 1.5);
+  // Peak height above the pin line. Lifting the control points by 4/3 of the
+  // target puts the curve's apex (t = 0.5) at exactly that height.
+  const arch = Math.min(WIRE_ARCH_MAX, dist * 0.15);
+  const lift = arch * (4 / 3);
   const p0 = new THREE.Vector3(a.x, a.y, a.z);
-  const p4 = new THREE.Vector3(b.x, b.y, b.z);
-  const p1 = new THREE.Vector3(a.x + dx * 0.14, a.y + lift * 0.45, a.z + dz * 0.14);
-  const p3 = new THREE.Vector3(b.x - dx * 0.14, b.y + lift * 0.45, b.z - dz * 0.14);
-  const p2 = new THREE.Vector3(a.x + dx * 0.5, (a.y + b.y) * 0.5 + lift, a.z + dz * 0.5);
-  return new THREE.CatmullRomCurve3([p0, p1, p2, p3, p4], false, 'catmullrom', 0.5);
+  const c1 = new THREE.Vector3(a.x + dx / 3, a.y + lift, a.z + dz / 3);
+  const c2 = new THREE.Vector3(b.x - dx / 3, b.y + lift, b.z - dz / 3);
+  const p3 = new THREE.Vector3(b.x, b.y, b.z);
+  return new THREE.CubicBezierCurve3(p0, c1, c2, p3);
 }
 
 export function buildWireGeometry(a, b) {
-  return new THREE.TubeGeometry(wireCurve(a, b), 20, 0.038, 6, false);
+  return new THREE.TubeGeometry(wireCurve(a, b), WIRE_TUBE_SEGMENTS, 0.038, WIRE_RADIAL, false);
 }

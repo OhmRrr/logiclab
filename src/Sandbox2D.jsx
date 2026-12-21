@@ -5,6 +5,8 @@ import {
 } from './simulator.js';
 import { PRESETS } from './presets.js';
 import { explainCircuit } from './circuitExplainer.js';
+import { useCircuitHistory } from './history.js';
+import { CIRCUIT_FILENAME, downloadCircuit, readCircuitFile } from './circuitIO.js';
 
 // ============================================================
 // Constants
@@ -479,6 +481,8 @@ export default function Sandbox2D({ onSwitchMode }) {
   const [panning, setPanning] = useState(null); // {startX, startY, panX, panY, pointerId, moved}
   const [zoom, setZoom] = useState(1); // 0.25 .. 4, screen = world * zoom + pan
   const [cut, setCut] = useState(null); // {pointerId, sx, sy, cx, cy, startWorld, curWorld, hits}
+  const [ioError, setIoError] = useState(''); // import error banner text
+  const [gateQuery, setGateQuery] = useState(''); // GATES search filter
 
   const svgRef = useRef(null);
   const idCounter = useRef(1);
@@ -486,10 +490,20 @@ export default function Sandbox2D({ onSwitchMode }) {
   const panRef = useRef({ x: 0, y: 0 });
   const wiresRef = useRef([]);
   const nodesRef = useRef([]);
+  const fileInputRef = useRef(null);
+  const dragStartRef = useRef(null); // { nodes, wires } snapshot taken when a chip drag starts
+  const dragMovedRef = useRef(false);
   useEffect(() => { zoomRef.current = zoom; }, [zoom]);
   useEffect(() => { panRef.current = pan; }, [pan]);
   useEffect(() => { wiresRef.current = wires; }, [wires]);
   useEffect(() => { nodesRef.current = nodes; }, [nodes]);
+
+  // ---------- Undo / redo (this sandbox's own 50-entry history) ----------
+  const {
+    record: recordHistory, undo: historyUndo, redo: historyRedo, canUndo, canRedo,
+  } = useCircuitHistory();
+  const recordRef = useRef(recordHistory);
+  useEffect(() => { recordRef.current = recordHistory; }, [recordHistory]);
 
   // ---------- Simulation ----------
   // Simulate, then persist settled values back onto node objects so the
@@ -562,6 +576,7 @@ export default function Sandbox2D({ onSwitchMode }) {
       node = { id: 'g_' + idCounter.current, type, label: type, x: cx, y: cy, state: 0 };
     }
     idCounter.current += 1;
+    recordRef.current(nodesRef.current, wiresRef.current);
     setNodes(prev => prev.concat([node]));
     setSelectedId(node.id);
   }, [pan, zoom]);
@@ -580,6 +595,9 @@ export default function Sandbox2D({ onSwitchMode }) {
     const p = getSvgPoint(e.clientX, e.clientY);
     setPendingWire(null);
     setPanning(null);
+    // snapshot for undo: recorded on pointer-up only if the chip actually moved
+    dragStartRef.current = { nodes: nodesRef.current, wires: wiresRef.current };
+    dragMovedRef.current = false;
     setDrag({ id, dx: p.x - node.x, dy: p.y - node.y, pointerId: e.pointerId });
     setSelectedId(id);
   }, [nodes, getSvgPoint]);
@@ -622,6 +640,7 @@ export default function Sandbox2D({ onSwitchMode }) {
       ? { nodeId: hit.nodeId, port: hit.port }
       : { nodeId: pw.from, port: pw.fromPort };
     if (wires.some(w => w.from === outSide.nodeId && w.to === inSide.nodeId && w.toPort === inSide.port)) return;
+    recordRef.current(nodesRef.current, wiresRef.current);
     setWires(prev => prev.concat([{
       id: 'w_' + idCounter.current,
       from: outSide.nodeId, fromPort: outSide.port,
@@ -640,6 +659,7 @@ export default function Sandbox2D({ onSwitchMode }) {
       const p = getSvgPoint(e.clientX, e.clientY);
       if (pendingWire && pendingWire.pointerId === e.pointerId) setMousePos(p);
       if (drag && drag.pointerId === e.pointerId) {
+        dragMovedRef.current = true;
         setNodes(prev => prev.map(n =>
           n.id === drag.id
             ? { ...n, x: snap(p.x - drag.dx), y: snap(p.y - drag.dy) }
@@ -658,10 +678,23 @@ export default function Sandbox2D({ onSwitchMode }) {
       if (pendingWire && pendingWire.pointerId === e.pointerId) {
         completeWireDrag(e.clientX, e.clientY);
       }
-      if (drag && drag.pointerId === e.pointerId) setDrag(null);
+      if (drag && drag.pointerId === e.pointerId) {
+        // one undo step per completed chip move
+        if (dragMovedRef.current && dragStartRef.current) {
+          recordRef.current(dragStartRef.current.nodes, dragStartRef.current.wires);
+        }
+        dragStartRef.current = null;
+        dragMovedRef.current = false;
+        setDrag(null);
+      }
       if (panning && panning.pointerId === e.pointerId) setPanning(null);
     };
     const onCancel = () => {
+      if (drag && dragMovedRef.current && dragStartRef.current) {
+        recordRef.current(dragStartRef.current.nodes, dragStartRef.current.wires);
+      }
+      dragStartRef.current = null;
+      dragMovedRef.current = false;
       setPendingWire(null);
       setDrag(null);
       setPanning(null);
@@ -727,6 +760,7 @@ export default function Sandbox2D({ onSwitchMode }) {
       setCut(null);
       if (ids.length > 0) {
         const kill = new Set(ids);
+        recordRef.current(nodesRef.current, wiresRef.current);
         setWires(prev => prev.filter(wire => !kill.has(wire.id)));
         setSelectedId(prev => (prev && kill.has(prev) ? null : prev));
       }
@@ -800,6 +834,7 @@ export default function Sandbox2D({ onSwitchMode }) {
 
   // ---------- Toggle input ----------
   const toggleInput = useCallback((id) => {
+    recordRef.current(nodesRef.current, wiresRef.current);
     setNodes(prev => prev.map(n =>
       n.type === 'INPUT' && n.id === id ? { ...n, state: n.state ? 0 : 1 } : n
     ));
@@ -807,6 +842,8 @@ export default function Sandbox2D({ onSwitchMode }) {
 
   // ---------- Delete ----------
   const deleteNode = useCallback((id) => {
+    if (!nodesRef.current.some(n => n.id === id)) return;
+    recordRef.current(nodesRef.current, wiresRef.current);
     setNodes(prev => prev.filter(n => n.id !== id));
     setWires(prev => prev.filter(w => w.from !== id && w.to !== id));
     setSelectedId(null);
@@ -816,6 +853,8 @@ export default function Sandbox2D({ onSwitchMode }) {
     if (!selectedId) return;
     // If selected is a wire, delete the wire; else the node.
     const isWire = wires.some(w => w.id === selectedId);
+    if (!isWire && !nodes.some(n => n.id === selectedId)) return;
+    recordRef.current(nodesRef.current, wiresRef.current);
     if (isWire) {
       setWires(prev => prev.filter(w => w.id !== selectedId));
     } else {
@@ -823,7 +862,7 @@ export default function Sandbox2D({ onSwitchMode }) {
       setWires(prev => prev.filter(w => w.from !== selectedId && w.to !== selectedId));
     }
     setSelectedId(null);
-  }, [selectedId, wires]);
+  }, [selectedId, wires, nodes]);
 
   const selectWire = useCallback((id) => {
     setSelectedId(id);
@@ -834,6 +873,7 @@ export default function Sandbox2D({ onSwitchMode }) {
     const preset = PRESET_LIST.find(p => p.key === key);
     if (!preset) return;
     const built = preset.build();
+    recordRef.current(nodesRef.current, wiresRef.current);
     setNodes(built.nodes);
     setWires(built.wires);
     setSelectedId(null);
@@ -843,20 +883,123 @@ export default function Sandbox2D({ onSwitchMode }) {
   }, []);
 
   const clearCanvas = useCallback(() => {
+    if (nodesRef.current.length === 0 && wiresRef.current.length === 0) return;
+    recordRef.current(nodesRef.current, wiresRef.current);
     setNodes([]);
     setWires([]);
     setSelectedId(null);
     setPendingWire(null);
   }, []);
 
+  // ---------- Undo / redo ----------
+  const applySnapshot = useCallback((snap) => {
+    setNodes(snap.nodes);
+    setWires(snap.wires);
+    setSelectedId(null);
+    setPendingWire(null);
+    setDrag(null);
+    setCut(null);
+    dragStartRef.current = null;
+    dragMovedRef.current = false;
+  }, []);
+
+  const undo = useCallback(() => {
+    const snap = historyUndo(nodesRef.current, wiresRef.current);
+    if (snap) applySnapshot(snap);
+  }, [historyUndo, applySnapshot]);
+
+  const redo = useCallback(() => {
+    const snap = historyRedo(nodesRef.current, wiresRef.current);
+    if (snap) applySnapshot(snap);
+  }, [historyRedo, applySnapshot]);
+
+  // ---------- Export / Import (same JSON shape as the 3D sandbox) ----------
+  const onExport = useCallback(() => {
+    downloadCircuit(nodesRef.current, wiresRef.current, CIRCUIT_FILENAME);
+  }, []);
+
+  const onImportFile = useCallback(async (file) => {
+    const res = await readCircuitFile(file);
+    if (!res.ok) {
+      setIoError(res.error || 'Could not read that file.');
+      return;
+    }
+    setIoError('');
+    recordRef.current(nodesRef.current, wiresRef.current);
+    setNodes(res.nodes);
+    setWires(res.wires);
+    setSelectedId(null);
+    setPendingWire(null);
+    setPan({ x: 40, y: 40 });
+    idCounter.current += 500;
+  }, []);
+
+  const onFilePicked = useCallback((e) => {
+    const input = e.currentTarget;
+    const file = input.files && input.files[0];
+    input.value = ''; // allow picking the same file again
+    if (!file) return;
+    onImportFile(file).catch(() => setIoError('Could not read that file.'));
+  }, [onImportFile]);
+
+  const onPickFile = useCallback(() => {
+    setIoError('');
+    if (fileInputRef.current) fileInputRef.current.click();
+  }, []);
+  const dismissIoError = useCallback(() => setIoError(''), []);
+  const onGateQuery = useCallback((e) => setGateQuery(e.target.value), []);
+  const onSearchKey = useCallback((e) => {
+    if (e.key === 'Escape') {
+      e.stopPropagation();
+      setGateQuery('');
+      e.currentTarget.blur();
+    }
+  }, []);
+
   // ---------- Keyboard ----------
+  //   Ctrl/Cmd+Z undo · Ctrl+Y / Ctrl+Shift+Z redo · Delete/Backspace remove selection
   useEffect(() => {
     const onKey = (e) => {
-      if (e.key === 'Delete' || e.key === 'Backspace') deleteSelected();
+      const t = e.target;
+      const tag = t && t.tagName ? t.tagName : '';
+      const typing = (tag === 'INPUT' && t.type !== 'range') || tag === 'TEXTAREA' ||
+        tag === 'SELECT' || (t && t.isContentEditable === true);
+      if (typing) return;
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+      if (mod && key === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) redo(); else undo();
+        return;
+      }
+      if (mod && key === 'y') {
+        e.preventDefault();
+        redo();
+        return;
+      }
+      if (mod || e.altKey) return;
+      if (key === 'Delete' || key === 'Backspace') deleteSelected();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [deleteSelected]);
+  }, [deleteSelected, undo, redo]);
+
+  // ---------- GATES search filter ----------
+  const gateQueryNorm = gateQuery.trim().toLowerCase();
+  const gateMatches = useCallback((label) => (
+    gateQueryNorm.length === 0 || label.toLowerCase().indexOf(gateQueryNorm) !== -1
+  ), [gateQueryNorm]);
+  const noFilter = gateQueryNorm.length === 0;
+  const showGroupGates = noFilter || gateMatches('AND') || gateMatches('OR') || gateMatches('NOT') ||
+    gateMatches('NAND') || gateMatches('NOR') || gateMatches('XOR') || gateMatches('XNOR') ||
+    gateMatches('BUFFER') || gateMatches('AND3') || gateMatches('AND4') || gateMatches('OR3') ||
+    gateMatches('OR4') || gateMatches('NAND3') || gateMatches('NOR3') || gateMatches('XOR3') ||
+    gateMatches('PARITY');
+  const showGroupSpecial = noFilter || gateMatches('TRANSMISSION GATE') || gateMatches('TRI-STATE BUF') ||
+    gateMatches('OPEN-COLLECTOR') || gateMatches('SCHMITT TRIGGER') || gateMatches('HALF-ADDER CELL') ||
+    gateMatches('FULL-ADDER CELL');
+  const showGroupIO = noFilter || gateMatches('INPUT SWITCH') || gateMatches('OUTPUT LED');
+  const noGateMatches = !showGroupGates && !showGroupSpecial && !showGroupIO;
 
   // ============================================================
   // Render
@@ -889,40 +1032,62 @@ export default function Sandbox2D({ onSwitchMode }) {
         <section className="ll-section ll-section-gates" aria-label="Gates">
           <div className="ll-section-head">Gates</div>
           <div className="ll-section-body">
-            <div className="ll-gate-grid">
-              <PaletteButton label="AND"  onClick={() => addComponent('AND')} />
-              <PaletteButton label="OR"   onClick={() => addComponent('OR')} />
-              <PaletteButton label="NOT"  onClick={() => addComponent('NOT')} />
-              <PaletteButton label="NAND" onClick={() => addComponent('NAND')} />
-              <PaletteButton label="NOR"  onClick={() => addComponent('NOR')} />
-              <PaletteButton label="XOR"  onClick={() => addComponent('XOR')} />
-              <PaletteButton label="XNOR" onClick={() => addComponent('XNOR')} />
-              <PaletteButton label="BUFFER" onClick={() => addComponent('BUFFER')} />
-              <PaletteButton label="AND3" onClick={() => addComponent('AND3')} />
-              <PaletteButton label="AND4" onClick={() => addComponent('AND4')} />
-              <PaletteButton label="OR3"  onClick={() => addComponent('OR3')} />
-              <PaletteButton label="OR4"  onClick={() => addComponent('OR4')} />
-              <PaletteButton label="NAND3" onClick={() => addComponent('NAND3')} />
-              <PaletteButton label="NOR3" onClick={() => addComponent('NOR3')} />
-              <PaletteButton label="XOR3" onClick={() => addComponent('XOR3')} />
-              <PaletteButton label="PARITY (4-in)" onClick={() => addComponent('PARITY')} />
-            </div>
+            <input
+              type="search"
+              className="ll-search"
+              placeholder="Filter gates…"
+              aria-label="Filter gates and components"
+              value={gateQuery}
+              onChange={onGateQuery}
+              onKeyDown={onSearchKey}
+            />
+            {noGateMatches && (
+              <div className="ll-search-empty">No component matches “{gateQuery.trim()}”.</div>
+            )}
+            {showGroupGates && (
+              <div className="ll-gate-grid">
+                {gateMatches('AND') && <PaletteButton label="AND"  onClick={() => addComponent('AND')} />}
+                {gateMatches('OR') && <PaletteButton label="OR"   onClick={() => addComponent('OR')} />}
+                {gateMatches('NOT') && <PaletteButton label="NOT"  onClick={() => addComponent('NOT')} />}
+                {gateMatches('NAND') && <PaletteButton label="NAND" onClick={() => addComponent('NAND')} />}
+                {gateMatches('NOR') && <PaletteButton label="NOR"  onClick={() => addComponent('NOR')} />}
+                {gateMatches('XOR') && <PaletteButton label="XOR"  onClick={() => addComponent('XOR')} />}
+                {gateMatches('XNOR') && <PaletteButton label="XNOR" onClick={() => addComponent('XNOR')} />}
+                {gateMatches('BUFFER') && <PaletteButton label="BUFFER" onClick={() => addComponent('BUFFER')} />}
+                {gateMatches('AND3') && <PaletteButton label="AND3" onClick={() => addComponent('AND3')} />}
+                {gateMatches('AND4') && <PaletteButton label="AND4" onClick={() => addComponent('AND4')} />}
+                {gateMatches('OR3') && <PaletteButton label="OR3"  onClick={() => addComponent('OR3')} />}
+                {gateMatches('OR4') && <PaletteButton label="OR4"  onClick={() => addComponent('OR4')} />}
+                {gateMatches('NAND3') && <PaletteButton label="NAND3" onClick={() => addComponent('NAND3')} />}
+                {gateMatches('NOR3') && <PaletteButton label="NOR3" onClick={() => addComponent('NOR3')} />}
+                {gateMatches('XOR3') && <PaletteButton label="XOR3" onClick={() => addComponent('XOR3')} />}
+                {gateMatches('PARITY') && <PaletteButton label="PARITY (4-in)" onClick={() => addComponent('PARITY')} />}
+              </div>
+            )}
 
-            <div className="ll-subhead">Special outputs &amp; cells</div>
-            <div className="ll-gate-grid">
-              <PaletteButton label="TRANSMISSION GATE" onClick={() => addComponent('TG')} compact wide />
-              <PaletteButton label="TRI-STATE BUF" onClick={() => addComponent('TRI')} compact />
-              <PaletteButton label="OPEN-COLLECTOR" onClick={() => addComponent('OC')} compact />
-              <PaletteButton label="SCHMITT TRIGGER" onClick={() => addComponent('SCHMITT')} compact />
-              <PaletteButton label="HALF-ADDER CELL" onClick={() => addComponent('HA')} compact />
-              <PaletteButton label="FULL-ADDER CELL" onClick={() => addComponent('FA')} compact />
-            </div>
+            {showGroupSpecial && (
+              <>
+                <div className="ll-subhead">Special outputs &amp; cells</div>
+                <div className="ll-gate-grid">
+                  {gateMatches('TRANSMISSION GATE') && <PaletteButton label="TRANSMISSION GATE" onClick={() => addComponent('TG')} compact wide />}
+                  {gateMatches('TRI-STATE BUF') && <PaletteButton label="TRI-STATE BUF" onClick={() => addComponent('TRI')} compact />}
+                  {gateMatches('OPEN-COLLECTOR') && <PaletteButton label="OPEN-COLLECTOR" onClick={() => addComponent('OC')} compact />}
+                  {gateMatches('SCHMITT TRIGGER') && <PaletteButton label="SCHMITT TRIGGER" onClick={() => addComponent('SCHMITT')} compact />}
+                  {gateMatches('HALF-ADDER CELL') && <PaletteButton label="HALF-ADDER CELL" onClick={() => addComponent('HA')} compact />}
+                  {gateMatches('FULL-ADDER CELL') && <PaletteButton label="FULL-ADDER CELL" onClick={() => addComponent('FA')} compact />}
+                </div>
+              </>
+            )}
 
-            <div className="ll-subhead">I/O</div>
-            <div className="ll-gate-grid">
-              <PaletteButton label="INPUT SWITCH" onClick={() => addComponent('INPUT')} accent />
-              <PaletteButton label="OUTPUT LED" onClick={() => addComponent('OUTPUT')} accent />
-            </div>
+            {showGroupIO && (
+              <>
+                <div className="ll-subhead">I/O</div>
+                <div className="ll-gate-grid">
+                  {gateMatches('INPUT SWITCH') && <PaletteButton label="INPUT SWITCH" onClick={() => addComponent('INPUT')} accent />}
+                  {gateMatches('OUTPUT LED') && <PaletteButton label="OUTPUT LED" onClick={() => addComponent('OUTPUT')} accent />}
+                </div>
+              </>
+            )}
           </div>
         </section>
 
@@ -968,52 +1133,107 @@ export default function Sandbox2D({ onSwitchMode }) {
       {/* ================= Main column ================= */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Toolbar */}
-        <header className="flex h-12 shrink-0 items-center gap-3 border-b border-[#334155] bg-[#0F172A] px-4">
-          {/* Only shown below 900px (CSS): opens the sidebar as a drawer */}
-          <button
-            type="button"
-            className="ll-menu-btn"
-            aria-label="Toggle components sidebar"
-            onClick={() => setSidebarOpen(o => !o)}
-          >
-            ☰
-          </button>
-          <span className="text-xs font-semibold text-slate-400">
-            {nodes.length} components · {wires.length} wires
-          </span>
-          {sim.cyclic && (
-            <span className="rounded bg-amber-950/60 px-2 py-0.5 text-[11px] font-semibold text-amber-400">
-              ⚠ Feedback loop — fixpoint settling
+        <header className="ll-tbar">
+          <div className="ll-tbar-left">
+            {/* Only shown below 900px (CSS): opens the sidebar as a drawer */}
+            <button
+              type="button"
+              className="ll-menu-btn"
+              aria-label="Toggle components sidebar"
+              onClick={() => setSidebarOpen(o => !o)}
+            >
+              ☰
+            </button>
+            <span className="whitespace-nowrap text-xs font-semibold text-slate-400">
+              {nodes.length} components · {wires.length} wires
             </span>
-          )}
-          <div className="ml-auto flex items-center gap-2">
+            {sim.cyclic && (
+              <span className="whitespace-nowrap rounded bg-amber-950/60 px-2 py-0.5 text-[11px] font-semibold text-amber-400">
+                ⚠ Feedback loop — fixpoint settling
+              </span>
+            )}
+          </div>
+          <div className="ll-tbar-actions">
+            <button
+              type="button"
+              className="ll-tbtn ll-tbtn-icon"
+              onClick={undo}
+              disabled={!canUndo}
+              title="Undo (Ctrl+Z)"
+              aria-label="Undo"
+            >
+              ↶
+            </button>
+            <button
+              type="button"
+              className="ll-tbtn ll-tbtn-icon"
+              onClick={redo}
+              disabled={!canRedo}
+              title="Redo (Ctrl+Y or Ctrl+Shift+Z)"
+              aria-label="Redo"
+            >
+              ↷
+            </button>
+            <span className="ll-tbar-sep" aria-hidden="true" />
+            <button
+              type="button"
+              className="ll-tbtn"
+              onClick={onExport}
+              title="Export the circuit as logiclab-circuit.json"
+            >
+              Export
+            </button>
+            <button
+              type="button"
+              className="ll-tbtn"
+              onClick={onPickFile}
+              title="Import a circuit JSON file exported from LogicLab"
+            >
+              Import
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".json,application/json"
+              className="ll-file-input"
+              onChange={onFilePicked}
+              aria-label="Import circuit JSON file"
+              tabIndex={-1}
+            />
+            <span className="ll-tbar-sep" aria-hidden="true" />
             <button
               type="button"
               onClick={onSwitchMode}
               title="Back to mode selector (2D / 3D)"
-              className="rounded-md border border-[#334155] bg-[#0F172A] px-2.5 py-1.5 text-xs font-semibold text-slate-400 transition-colors hover:border-cyan-600 hover:text-cyan-300"
+              className="ll-tbtn ll-tbtn-ghost"
             >
               Switch mode
             </button>
             <button
+              type="button"
               onClick={() => setExplainOpen(o => !o)}
               className={
-                'rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors ' +
-                (explainOpen
-                  ? 'border-cyan-600 bg-cyan-950/40 text-cyan-300'
-                  : 'border-[#334155] bg-[#1E293B] text-slate-300 hover:border-cyan-600 hover:text-cyan-300')
+                'll-tbtn' +
+                (explainOpen ? ' ll-tbtn-on' : '')
               }
             >
               {explainOpen ? 'Hide Explanation' : 'Explain this circuit'}
             </button>
             <button
+              type="button"
               onClick={() => setPanelOpen(o => !o)}
-              className="rounded-md border border-[#334155] bg-[#1E293B] px-3 py-1.5 text-xs font-semibold text-slate-300 transition-colors hover:border-cyan-600 hover:text-cyan-300"
+              className="ll-tbtn"
             >
               {panelOpen ? 'Hide Analysis' : 'Show Analysis'}
             </button>
           </div>
         </header>
+        {ioError && (
+          <div className="ll-io-error" role="alert">
+            <span><strong>Import failed:</strong> {ioError}</span>
+            <button type="button" onClick={dismissIoError} aria-label="Dismiss import error">✕</button>
+          </div>
+        )}
 
         <div className="relative flex min-h-0 flex-1">
           {/* ---------- Canvas ---------- */}

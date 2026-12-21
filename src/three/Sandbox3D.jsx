@@ -14,29 +14,64 @@
 //   - a single shadow-casting directional light (512 map, tight frustum that
 //     follows the circuit); every other light/mesh stays off the shadow pass
 //   - per-wire TubeGeometry is created once and disposed when the wire goes
+//   - animation (camera fit, signal pulses) runs in useFrame and only touches
+//     refs / shared materials; invalidate() is called while something moves
+//   - contact shadows use a retained 256² map that is re-baked on demand
+//     (structure edit / preset load / chip drag end), never per frame
 // ============================================================
 import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
-import { AdaptiveDpr, OrbitControls } from '@react-three/drei';
+import { AdaptiveDpr, Html, OrbitControls } from '@react-three/drei';
 import * as THREE from 'three';
+import { HorizontalBlurShader } from 'three/addons/shaders/HorizontalBlurShader.js';
+import { VerticalBlurShader } from 'three/addons/shaders/VerticalBlurShader.js';
 
 import {
   GATE_DEFS, simulate, generateTruthTable, withPersistedValues,
 } from '../simulator.js';
 import { PRESETS } from '../presets.js';
 import { explainCircuit } from '../circuitExplainer.js';
+import { useCircuitHistory } from '../history.js';
+import {
+  CIRCUIT_FILENAME, downloadCircuit, readCircuitFile,
+} from '../circuitIO.js';
+import { componentTooltip, portLabel } from '../gateHints.js';
 import {
   PX, CHIP_W, CHIP_Y, CHIP_TOP_Y, PIN_LEN, PIN_Y, SWITCH_PORT_DX, LED_PORT_DX, BENCH,
   GEO, MAT, NO_RAYCAST, portZOffsets, portWorldPos, portsOfNodes,
   gateLabelTexture, ioLabelTexture, wireCurve, buildWireGeometry,
 } from './resources.js';
+import { computeFitCamera } from './fit.js';
 import { computeWireSignals } from './signals.js';
 
 // ---------- camera / lighting constants ----------
 const CAM_START = [15, 32, 47];
 const CAM_TARGET = [15, 0, 10];
+const CAM_MIN_DIST = 5;
+const CAM_MAX_DIST = 90;     // far enough to frame the largest presets on narrow viewports
+const FIT_DURATION = 0.55;   // seconds, Fit to View / auto-frame
+const RESET_DURATION = 0.45; // seconds, Reset view
 const LIGHT_OFFSET = [-13, 30, 19];
 const SHADOW_FRUSTUM = { half: 21, halfV: 16 };
+
+// Contact shadows sit just above the bench decals and just below the chips.
+const CONTACT_Y = 0.016;
+const IO_LABEL_Y = 0.009;
+const GRID_Y = 0.004;
+
+// ---------- signal pulse constants ----------
+const PULSE_DURATION = 0.2; // seconds: spark travel time source -> destination
+const PULSE_POOL = 12;      // max simultaneous sparks / pulsed wires
+const SPARK_ARGS = [GEO.spark, MAT.spark, PULSE_POOL];
+
+// ---------- clock constants ----------
+const CLOCK_LABEL_RE = /^(CLK|CK|CP|EN)$/i; // INPUT switches that act as a clock / enable
+const CLOCK_MIN_HZ = 0.5;
+const CLOCK_MAX_HZ = 4;
+const CLOCK_PULSE_MS = 140; // Step Clock high time before it falls back to 0
+function isClockNode(n) {
+  return n.type === 'INPUT' && CLOCK_LABEL_RE.test(n.label || '');
+}
 
 const MOUSE_BUTTONS = {
   LEFT: THREE.MOUSE.ROTATE,
@@ -50,7 +85,7 @@ const PORT_DROP_PX = 26;   // screen px: drop this close to an opposite pin -> c
 const CLICK_SLOP_PX = 4;   // a press that moves less than this is a click (toggle)
 const WIRE_CUT_PX = 8;     // screen px: how close the knife stroke must pass a wire
 const CUT_MIN_PX = 3;      // knife stroke shorter than this cuts nothing
-const WIRE_POLY_SEGMENTS = 14;
+const WIRE_POLY_SEGMENTS = 24; // samples of wireCurve for the knife (same curve as the tube)
 
 // ---------- bench placement of the small parts ----------
 const SWITCH_BASE_Y = 0.14;
@@ -164,6 +199,27 @@ function circuitReducer(state, action) {
       if (!toggled) return state;
       return { nodes: settle(next, wires), wires };
     }
+    case 'set-clock': {
+      // Clock edge: drives every clocked INPUT switch (CLK / CK / CP / EN) to
+      // one level through the same simulator — no extra engine, no history.
+      const level = action.value ? 1 : 0;
+      let changed = false;
+      const next = [];
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i];
+        if (isClockNode(n) && (n.state ? 1 : 0) !== level) {
+          next.push({ ...n, state: level });
+          changed = true;
+        } else {
+          next.push(n);
+        }
+      }
+      if (!changed) return state;
+      return { nodes: settle(next, wires), wires };
+    }
+    case 'restore':
+      // Undo / redo: the snapshot already carries settled prevValues.
+      return { nodes: action.nodes, wires: action.wires };
     case 'add-node': {
       const next = nodes.concat([action.node]);
       return { nodes: settle(next, wires), wires };
@@ -281,6 +337,341 @@ function ControlsLoop() {
     if (controls.update()) invalidate();
   });
   return null;
+}
+
+// Camera flights for "Fit to View", "Reset view" and auto-framing. The tween
+// lives in a ref and is stepped in useFrame (no setState); invalidate() keeps
+// frames coming only while a flight is running. Any pointer press or wheel
+// cancels the flight so the user always wins.
+function CameraRig({ rigRef }) {
+  const camera = useThree((s) => s.camera);
+  const controls = useThree((s) => s.controls);
+  const invalidate = useThree((s) => s.invalidate);
+  const tween = useRef(null);
+
+  useEffect(() => {
+    rigRef.current = {
+      flyTo(targetPos, camPos, duration) {
+        const ct = controls ? controls.target : null;
+        tween.current = {
+          t: 0,
+          dur: Math.max(0.05, duration || FIT_DURATION),
+          fromT: ct ? [ct.x, ct.y, ct.z] : [CAM_TARGET[0], CAM_TARGET[1], CAM_TARGET[2]],
+          toT: [targetPos[0], targetPos[1], targetPos[2]],
+          fromP: [camera.position.x, camera.position.y, camera.position.z],
+          toP: [camPos[0], camPos[1], camPos[2]],
+        };
+        if (controls) controls.enabled = true;
+        invalidate();
+      },
+      cancel() {
+        tween.current = null;
+      },
+    };
+    return () => { rigRef.current = null; };
+  }, [camera, controls, invalidate, rigRef]);
+
+  useFrame((_, delta) => {
+    const tw = tween.current;
+    if (!tw) return;
+    tw.t += Math.min(delta, 0.05); // clamp tab-switch hitches
+    let k = tw.t / tw.dur;
+    if (k > 1) k = 1;
+    // easeInOutQuad
+    const e = k < 0.5 ? 2 * k * k : 1 - ((-2 * k + 2) * (-2 * k + 2)) / 2;
+    camera.position.set(
+      tw.fromP[0] + (tw.toP[0] - tw.fromP[0]) * e,
+      tw.fromP[1] + (tw.toP[1] - tw.fromP[1]) * e,
+      tw.fromP[2] + (tw.toP[2] - tw.fromP[2]) * e
+    );
+    if (controls) {
+      controls.target.set(
+        tw.fromT[0] + (tw.toT[0] - tw.fromT[0]) * e,
+        tw.fromT[1] + (tw.toT[1] - tw.fromT[1]) * e,
+        tw.fromT[2] + (tw.toT[2] - tw.fromT[2]) * e
+      );
+    }
+    if (k >= 1) {
+      tween.current = null;
+      if (controls) controls.update();
+    } else {
+      invalidate();
+    }
+  });
+  return null;
+}
+
+// ---------- Signal pulses ----------
+// Small emissive sparks travel source -> destination along the wire curve
+// while the changed wires' shared pulse materials ramp up and settle back.
+// One InstancedMesh with a fixed pool (PULSE_POOL) draws every spark.
+const _pulsePoint = new THREE.Vector3();
+const _pulseDummy = new THREE.Object3D();
+
+function pulseRamp(k) {
+  // quick attack, short hold, smooth settle
+  if (k < 0.25) return k / 0.25;
+  if (k < 0.55) return 1;
+  const d = (k - 0.55) / 0.45;
+  return d >= 1 ? 0 : 1 - d;
+}
+function restoreWireMaterial(p) {
+  if (p.mesh) p.mesh.material = p.on ? MAT.wireOn : MAT.wire;
+}
+
+function Pulses({ pulseRef, wireMeshesRef }) {
+  const meshRef = useRef(null);
+  const invalidate = useThree((s) => s.invalidate);
+  const stRef = useRef({ active: [] });
+
+  useLayoutEffect(() => {
+    // start with an empty pool: nothing is drawn until trigger() is called
+    if (meshRef.current) meshRef.current.count = 0;
+  }, []);
+
+  useEffect(() => {
+    const st = stRef.current;
+    const api = {
+      trigger(entries) {
+        // A new burst replaces the old one: settle whatever was still glowing.
+        for (let i = 0; i < st.active.length; i++) restoreWireMaterial(st.active[i]);
+        st.active = [];
+        const n = Math.min(entries.length, PULSE_POOL);
+        for (let i = 0; i < n; i++) {
+          const e = entries[i];
+          const mesh = wireMeshesRef.current.get(e.id) || null;
+          if (mesh) mesh.material = e.on ? MAT.wirePulseOn : MAT.wirePulseOff;
+          st.active.push({ on: !!e.on, mesh, t: 0, curve: wireCurve(e.a, e.b) });
+        }
+        if (st.active.length > 0) invalidate();
+      },
+    };
+    pulseRef.current = api;
+    return () => {
+      if (pulseRef.current === api) pulseRef.current = null;
+      for (let i = 0; i < st.active.length; i++) restoreWireMaterial(st.active[i]);
+      st.active = [];
+      MAT.wirePulseOn.emissiveIntensity = 1.0;
+      MAT.wirePulseOff.emissiveIntensity = 0.0;
+    };
+  }, [pulseRef, wireMeshesRef, invalidate]);
+
+  useFrame((_, delta) => {
+    const mesh = meshRef.current;
+    if (!mesh) return;
+    const active = stRef.current.active;
+    if (active.length === 0) {
+      if (mesh.count !== 0) mesh.count = 0;
+      return;
+    }
+    const dt = Math.min(delta, 0.05);
+    let alive = 0;
+    let peakOn = 0;
+    let peakOff = 0;
+    for (let i = 0; i < active.length; i++) {
+      const p = active[i];
+      p.t += dt;
+      const k = p.t / PULSE_DURATION;
+      if (k >= 1) {
+        restoreWireMaterial(p);
+        continue;
+      }
+      const ramp = pulseRamp(k);
+      if (p.on) { if (ramp > peakOn) peakOn = ramp; } else if (ramp > peakOff) peakOff = ramp;
+      p.curve.getPoint(k, _pulsePoint);
+      const s = 0.7 + 1.0 * Math.sin(Math.PI * k); // grows mid-flight, shrinks at the ends
+      _pulseDummy.position.copy(_pulsePoint);
+      _pulseDummy.rotation.set(0, 0, 0);
+      _pulseDummy.scale.set(s, s, s);
+      _pulseDummy.updateMatrix();
+      mesh.setMatrixAt(alive, _pulseDummy.matrix);
+      active[alive] = p;
+      alive += 1;
+    }
+    active.length = alive;
+    mesh.count = alive;
+    MAT.wirePulseOn.emissiveIntensity = 1.0 + 1.7 * peakOn;
+    MAT.wirePulseOff.emissiveIntensity = 1.2 * peakOff;
+    if (alive > 0) {
+      mesh.instanceMatrix.needsUpdate = true;
+      invalidate();
+    }
+  });
+
+  return (
+    <instancedMesh
+      ref={meshRef}
+      args={SPARK_ARGS}
+      raycast={NO_RAYCAST}
+      frustumCulled={false}
+    />
+  );
+}
+
+// ---------- Baked contact shadows ----------
+// A low-resolution depth render from just under the bench, blurred with a
+// separable 9-tap Gaussian into a soft dark pool beneath every part. All GPU
+// resources are created once and disposed on unmount; a new bake runs only
+// when `bakeKey` changes (structure edit, preset load, chip drag end), so the
+// steady-state per-frame cost is a single transparent quad (one draw call).
+const CONTACT_POS = [BENCH.cx, CONTACT_Y, BENCH.cz];
+const CONTACT_W = BENCH.w;
+const CONTACT_D = BENCH.d;
+const CONTACT_RES = 256;
+const CONTACT_FAR = 1.8;     // only things within 1.8 units above the plane cast
+const CONTACT_BLUR = 2.4;
+const CONTACT_OPACITY = 0.34;
+const CONTACT_TINT = '#020617';
+
+function ContactShadowMap({ bakeKey }) {
+  const gl = useThree((s) => s.gl);
+  const scene = useThree((s) => s.scene);
+  const invalidate = useThree((s) => s.invalidate);
+  const groupRef = useRef(null);
+  const camRef = useRef(null);
+  const pendingRef = useRef(true);
+  const ctxRef = useRef(null); // { gl, scene, res } — set in a layout effect
+
+  const res = useMemo(() => {
+    const rt = new THREE.WebGLRenderTarget(CONTACT_RES, CONTACT_RES);
+    const rtBlur = new THREE.WebGLRenderTarget(CONTACT_RES, CONTACT_RES);
+    rt.texture.generateMipmaps = false;
+    rtBlur.texture.generateMipmaps = false;
+    rt.texture.minFilter = THREE.LinearFilter;
+    rtBlur.texture.minFilter = THREE.LinearFilter;
+
+    // The whole scene is rendered with this depth material; the two shader
+    // patches turn linear depth into a tinted, alpha-weighted shadow blob.
+    const depthMat = new THREE.MeshDepthMaterial();
+    depthMat.depthTest = false;
+    depthMat.depthWrite = false;
+    depthMat.onBeforeCompile = (shader) => {
+      shader.uniforms.ucolor = { value: new THREE.Color(CONTACT_TINT) };
+      shader.fragmentShader = shader.fragmentShader
+        .replace('void main() {', 'uniform vec3 ucolor;\nvoid main() {')
+        .replace(
+          'vec4( vec3( 1.0 - fragCoordZ ), opacity );',
+          'vec4( ucolor * fragCoordZ * 2.0, ( 1.0 - fragCoordZ ) * 1.0 );'
+        );
+    };
+
+    const planeGeo = new THREE.PlaneGeometry(CONTACT_W, CONTACT_D).rotateX(Math.PI / 2);
+    const hMat = new THREE.ShaderMaterial(HorizontalBlurShader);
+    const vMat = new THREE.ShaderMaterial(VerticalBlurShader);
+    hMat.depthTest = false;
+    vMat.depthTest = false;
+    const blurQuad = new THREE.Mesh(planeGeo);
+    blurQuad.frustumCulled = false;
+    const viewMat = new THREE.MeshBasicMaterial({
+      map: rt.texture, transparent: true, opacity: CONTACT_OPACITY, depthWrite: false,
+    });
+    return { rt, rtBlur, depthMat, planeGeo, hMat, vMat, blurQuad, viewMat };
+  }, []);
+
+  useLayoutEffect(() => {
+    ctxRef.current = { gl, scene, res };
+    return () => { ctxRef.current = null; };
+  }, [gl, scene, res]);
+
+  useEffect(() => () => {
+    res.rt.dispose();
+    res.rtBlur.dispose();
+    res.depthMat.dispose();
+    res.planeGeo.dispose();
+    res.hMat.dispose();
+    res.vMat.dispose();
+    res.viewMat.dispose();
+  }, [res]);
+
+  // Re-bake whenever the circuit structure or a chip position changes.
+  useEffect(() => {
+    pendingRef.current = true;
+    invalidate();
+  }, [bakeKey, invalidate]);
+
+  useFrame(() => {
+    if (!pendingRef.current) return;
+    const ctx = ctxRef.current;
+    const group = groupRef.current;
+    const cam = camRef.current;
+    if (!ctx || !group || !cam) return;
+    pendingRef.current = false;
+    const { gl, scene, res } = ctx;
+
+    const prevBg = scene.background;
+    const prevOverride = scene.overrideMaterial;
+    const prevTarget = gl.getRenderTarget();
+    const prevShadowAuto = gl.shadowMap.autoUpdate;
+    gl.shadowMap.autoUpdate = false; // depth-only renders do not need the light's shadow map
+
+    group.visible = false;
+    scene.background = null;
+    scene.overrideMaterial = res.depthMat;
+
+    // 1) depth of everything above CONTACT_Y, seen from below
+    gl.setRenderTarget(res.rt);
+    gl.render(scene, cam);
+
+    // 2) separable blur, two ping-pong passes (second one softer = smooth)
+    const pass = (amount) => {
+      res.blurQuad.material = res.hMat;
+      res.hMat.uniforms.tDiffuse.value = res.rt.texture;
+      res.hMat.uniforms.h.value = amount / CONTACT_RES;
+      gl.setRenderTarget(res.rtBlur);
+      gl.render(res.blurQuad, cam);
+      res.blurQuad.material = res.vMat;
+      res.vMat.uniforms.tDiffuse.value = res.rtBlur.texture;
+      res.vMat.uniforms.v.value = amount / CONTACT_RES;
+      gl.setRenderTarget(res.rt);
+      gl.render(res.blurQuad, cam);
+    };
+    pass(CONTACT_BLUR);
+    pass(CONTACT_BLUR * 0.4);
+
+    gl.setRenderTarget(prevTarget);
+    scene.overrideMaterial = prevOverride;
+    scene.background = prevBg;
+    gl.shadowMap.autoUpdate = prevShadowAuto;
+    group.visible = true;
+  });
+
+  return (
+    <group ref={groupRef} position={CONTACT_POS} rotation={[Math.PI / 2, 0, 0]}>
+      <mesh
+        geometry={res.planeGeo}
+        material={res.viewMat}
+        scale={[1, -1, 1]}
+        rotation={[-Math.PI / 2, 0, 0]}
+        raycast={NO_RAYCAST}
+        frustumCulled={false}
+      />
+      <orthographicCamera
+        ref={camRef}
+        args={[
+          -CONTACT_W / 2, CONTACT_W / 2, CONTACT_D / 2, -CONTACT_D / 2, 0, CONTACT_FAR,
+        ]}
+      />
+    </group>
+  );
+}
+
+// Hover tooltip anchored to a 3D position (Drei <Html>, never intercepts the pointer).
+function HoverTip({ hover }) {
+  if (!hover) return null;
+  return (
+    <Html
+      position={hover.pos}
+      center
+      zIndexRange={[30, 10]}
+      style={{ pointerEvents: 'none' }}
+      className="ll-tip-anchor"
+    >
+      <div className="ll-tip" role="tooltip">
+        <div className="ll-tip-title">{hover.title}</div>
+        {hover.hint ? <div className="ll-tip-hint">{hover.hint}</div> : null}
+      </div>
+    </Html>
+  );
 }
 
 // The single shadow-casting key light. Its position, target and frustum
@@ -426,13 +817,30 @@ function WirePreview({ previewRef }) {
 
 // One wire = one TubeGeometry along the shared wire curve. The geometry is
 // rebuilt only when one of its endpoints moves, and disposed on removal.
-function WireMesh({ ax, ay, az, bx, by, bz, on }) {
+// The mesh registers itself so the pulse driver can swap its material for a
+// few frames without re-rendering React.
+function WireMesh({ id, ax, ay, az, bx, by, bz, on, registerWire, unregisterWire }) {
+  const meshRef = useRef(null);
   const geo = useMemo(
     () => buildWireGeometry({ x: ax, y: ay, z: az }, { x: bx, y: by, z: bz }),
     [ax, ay, az, bx, by, bz]
   );
   useEffect(() => () => geo.dispose(), [geo]);
-  return <mesh geometry={geo} material={on ? MAT.wireOn : MAT.wire} raycast={NO_RAYCAST} frustumCulled={false} />;
+  useEffect(() => {
+    const mesh = meshRef.current;
+    if (!mesh) return undefined;
+    registerWire(id, mesh);
+    return () => unregisterWire(id, mesh);
+  }, [id, registerWire, unregisterWire]);
+  return (
+    <mesh
+      ref={meshRef}
+      geometry={geo}
+      material={on ? MAT.wireOn : MAT.wire}
+      raycast={NO_RAYCAST}
+      frustumCulled={false}
+    />
+  );
 }
 
 // ============================================================
@@ -620,13 +1028,31 @@ export default function Sandbox3D({ onSwitchMode }) {
   const [explainOpen, setExplainOpen] = useState(false);
   const [shiftPan, setShiftPan] = useState(false);
   const [cut, setCut] = useState(null); // { sx, sy, cx, cy, moved, hits }
+  const [hover, setHover] = useState(null); // tooltip { key, pos, title, hint }
+  const [bakeTick, setBakeTick] = useState(0); // re-bakes the contact-shadow map after moves
+  const [pulseEpoch, setPulseEpoch] = useState(0); // forces a pulse scan after load / undo / redo
+  const [ioError, setIoError] = useState(''); // import error banner text
+  const [gateQuery, setGateQuery] = useState(''); // GATES search filter
+  const [clockHz, setClockHz] = useState(1); // continuous clock speed (0.5 .. 4 Hz)
+  const [clockRunning, setClockRunning] = useState(false);
+  const [clockLit, setClockLit] = useState(false); // HUD dot: flips on every clock edge
 
   const wrapRef = useRef(null);
   const apiRef = useRef(null);
+  const rigRef = useRef(null); // { flyTo, cancel } — filled by <CameraRig>
   const previewRef = useRef(null);
   const pickablesRef = useRef([]);
   const idCounter = useRef(1);
   const engineRef = useRef(null); // { down } — filled by the pointer-engine effect
+  const wireMeshesRef = useRef(new Map()); // wire id -> mesh (pulse material swap)
+  const pulseRef = useRef(null); // { trigger(entries) } — filled by <Pulses>
+  const hoverKeyRef = useRef(null);
+  const prevWireRef = useRef(null); // wire id -> 0|1, for pulse diffing
+  const fileInputRef = useRef(null);
+  const stepTimerRef = useRef(0);
+  const clockIdsRef = useRef([]);
+  const clockHzRef = useRef(1);
+  const didInitialFit = useRef(false);
 
   // ---------- Simulation (same engine as 2D; settled values are persisted by
   // the reducer whenever the circuit logic changes) ----------
@@ -672,6 +1098,83 @@ export default function Sandbox3D({ onSwitchMode }) {
     const i = list.indexOf(mesh);
     if (i !== -1) list.splice(i, 1);
   }, []);
+  const registerWire = useCallback((id, mesh) => {
+    wireMeshesRef.current.set(id, mesh);
+  }, []);
+  const unregisterWire = useCallback((id, mesh) => {
+    if (wireMeshesRef.current.get(id) === mesh) wireMeshesRef.current.delete(id);
+  }, []);
+
+  // ---------- Undo / redo (this sandbox's own 50-entry history) ----------
+  const {
+    record: recordHistory, undo: historyUndo, redo: historyRedo, canUndo, canRedo,
+  } = useCircuitHistory();
+  // The pointer engine (mounted once) reads the recorder through a ref.
+  const recordRef = useRef(recordHistory);
+  useEffect(() => { recordRef.current = recordHistory; }, [recordHistory]);
+
+  // ---------- Camera: Fit to View / Reset view / auto-frame ----------
+  const fitToView = useCallback((list) => {
+    const api = apiRef.current;
+    const rig = rigRef.current;
+    if (!api || !rig) return;
+    const cam = api.camera;
+    const ct = api.controls ? api.controls.target : null;
+    const wx = wrapRef.current ? wrapRef.current.clientWidth : 0;
+    const wy = wrapRef.current ? wrapRef.current.clientHeight : 0;
+    const aspect = cam.aspect || (wx > 0 && wy > 0 ? wx / wy : 16 / 9);
+    const dir = [
+      cam.position.x - (ct ? ct.x : CAM_TARGET[0]),
+      cam.position.y - (ct ? ct.y : CAM_TARGET[1]),
+      cam.position.z - (ct ? ct.z : CAM_TARGET[2]),
+    ];
+    const fit = computeFitCamera(list, aspect, cam.fov || 40, dir, CAM_MIN_DIST, CAM_MAX_DIST);
+    rig.flyTo(fit.target, fit.position, FIT_DURATION);
+  }, []);
+
+  const resetView = useCallback(() => {
+    const api = apiRef.current;
+    if (!api) return;
+    const rig = rigRef.current;
+    if (rig) {
+      rig.flyTo(CAM_TARGET, CAM_START, RESET_DURATION);
+      return;
+    }
+    api.camera.position.set(CAM_START[0], CAM_START[1], CAM_START[2]);
+    if (api.controls) {
+      api.controls.target.set(CAM_TARGET[0], CAM_TARGET[1], CAM_TARGET[2]);
+      api.controls.update();
+    }
+    api.invalidate();
+  }, []);
+
+  // Auto-frame once on first mount (the initial circuit is the Half Adder preset).
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => {
+      if (didInitialFit.current) return;
+      didInitialFit.current = true;
+      fitToView(INITIAL.nodes);
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [fitToView]);
+
+  const applySnapshot = useCallback((snap) => {
+    dispatch({ type: 'restore', nodes: snap.nodes, wires: snap.wires });
+    setSelectedId(null);
+    setClockRunning(false);
+    setBakeTick((t) => t + 1);
+    setPulseEpoch((e) => e + 1);
+  }, []);
+
+  const undo = useCallback(() => {
+    const snap = historyUndo(nodesRef.current, wiresRef.current);
+    if (snap) applySnapshot(snap);
+  }, [historyUndo, applySnapshot]);
+
+  const redo = useCallback(() => {
+    const snap = historyRedo(nodesRef.current, wiresRef.current);
+    if (snap) applySnapshot(snap);
+  }, [historyRedo, applySnapshot]);
 
   // ---------- Actions ----------
   const addComponent = useCallback((type) => {
@@ -685,53 +1188,180 @@ export default function Sandbox3D({ onSwitchMode }) {
     else if (type === 'OUTPUT') node = { id: 'led_' + k, type, label: 'OUT' + k, x, y, state: 0 };
     else node = { id: 'g_' + k, type, label: type, x, y, state: 0 };
     idCounter.current += 1;
+    recordHistory(nodesRef.current, wiresRef.current);
     dispatch({ type: 'add-node', node });
     setSelectedId(node.id);
-  }, []);
+    // No auto-frame on a single added gate — only presets / imports re-frame.
+  }, [recordHistory]);
 
   const loadPreset = useCallback((key) => {
     const preset = PRESETS.find((p) => p.key === key);
     if (!preset) return;
     const built = preset.build();
+    recordHistory(nodesRef.current, wiresRef.current);
+    setClockRunning(false);
     dispatch({ type: 'load', nodes: built.nodes, wires: built.wires });
     setSelectedId(null);
+    setBakeTick((t) => t + 1);
+    setPulseEpoch((e) => e + 1);
     idCounter.current += 500; // avoid id collisions across loads
-  }, []);
+    fitToView(built.nodes); // auto-frame the loaded preset
+  }, [recordHistory, fitToView]);
 
   const clearCanvas = useCallback(() => {
+    if (nodesRef.current.length === 0 && wiresRef.current.length === 0) return;
+    recordHistory(nodesRef.current, wiresRef.current);
+    setClockRunning(false);
     dispatch({ type: 'clear' });
     setSelectedId(null);
-  }, []);
+    setPulseEpoch((e) => e + 1);
+  }, [recordHistory]);
 
-  const resetView = useCallback(() => {
-    const api = apiRef.current;
-    if (!api) return;
-    api.camera.position.set(CAM_START[0], CAM_START[1], CAM_START[2]);
-    if (api.controls) {
-      api.controls.target.set(CAM_TARGET[0], CAM_TARGET[1], CAM_TARGET[2]);
-      api.controls.update();
-    }
-    api.invalidate();
-  }, []);
+  const deleteSelected = useCallback(() => {
+    const id = selectedRef.current;
+    if (!id) return;
+    if (!nodesRef.current.some((n) => n.id === id)) return;
+    recordHistory(nodesRef.current, wiresRef.current);
+    dispatch({ type: 'delete-node', id });
+    setSelectedId(null);
+    setBakeTick((t) => t + 1);
+  }, [recordHistory]);
 
   const toggleExplain = useCallback(() => {
     setExplainOpen((o) => !o);
     setPanelOpen(true); // the explanation lives at the top of the analysis panel
   }, []);
 
-  // ---------- Keyboard: Delete removes the selected component ----------
+  // ---------- Export / Import (same JSON shape as the 2D sandbox) ----------
+  const onExport = useCallback(() => {
+    downloadCircuit(nodesRef.current, wiresRef.current, CIRCUIT_FILENAME);
+  }, []);
+
+  const onImportFile = useCallback(async (file) => {
+    const res = await readCircuitFile(file);
+    if (!res.ok) {
+      setIoError(res.error || 'Could not read that file.');
+      return;
+    }
+    setIoError('');
+    recordHistory(nodesRef.current, wiresRef.current);
+    setClockRunning(false);
+    dispatch({ type: 'load', nodes: res.nodes, wires: res.wires });
+    setSelectedId(null);
+    setBakeTick((t) => t + 1);
+    setPulseEpoch((e) => e + 1);
+    idCounter.current += 500;
+    fitToView(res.nodes); // auto-frame the imported circuit
+  }, [recordHistory, fitToView]);
+
+  const onFilePicked = useCallback((e) => {
+    const input = e.currentTarget;
+    const file = input.files && input.files[0];
+    input.value = ''; // allow picking the same file again
+    if (!file) return;
+    onImportFile(file).catch(() => setIoError('Could not read that file.'));
+  }, [onImportFile]);
+
+  // ---------- Clock (sequential presets: INPUT switches labelled CLK / CK / CP / EN) ----------
+  const clockInputs = useMemo(() => {
+    const ids = [];
+    for (let i = 0; i < nodes.length; i++) if (isClockNode(nodes[i])) ids.push(nodes[i].id);
+    return ids;
+  }, [nodes]);
+  const clockCount = clockInputs.length;
+  useEffect(() => { clockIdsRef.current = clockInputs; }, [clockInputs]);
+  useEffect(() => { clockHzRef.current = clockHz; }, [clockHz]);
+
+  // One clock edge: drive every clock input to 1, then back to 0 after a short
+  // high time. The simulator sees a normal rising edge — no new engine.
+  const stepClock = useCallback(() => {
+    if (clockIdsRef.current.length === 0) return;
+    dispatch({ type: 'set-clock', value: 1 });
+    setClockLit(true);
+    if (stepTimerRef.current) window.clearTimeout(stepTimerRef.current);
+    stepTimerRef.current = window.setTimeout(() => {
+      stepTimerRef.current = 0;
+      dispatch({ type: 'set-clock', value: 0 });
+      setClockLit(false);
+    }, CLOCK_PULSE_MS);
+  }, []);
+  useEffect(() => () => {
+    if (stepTimerRef.current) window.clearTimeout(stepTimerRef.current);
+  }, []);
+
+  // Continuous clock: self-scheduling timer; the period is read from a ref so
+  // moving the speed slider does not restart the pulse train.
+  useEffect(() => {
+    if (!clockRunning || clockCount === 0) return undefined;
+    let high = false;
+    let timer = 0;
+    const tick = () => {
+      high = !high;
+      dispatch({ type: 'set-clock', value: high ? 1 : 0 });
+      setClockLit(high);
+      timer = window.setTimeout(tick, 500 / clockHzRef.current);
+    };
+    tick();
+    return () => {
+      window.clearTimeout(timer);
+      dispatch({ type: 'set-clock', value: 0 });
+      setClockLit(false);
+    };
+  }, [clockRunning, clockCount]);
+
+  // ---------- GATES search filter ----------
+  const gateQueryNorm = gateQuery.trim().toLowerCase();
+  const gateMatches = useCallback((label) => (
+    gateQueryNorm.length === 0 || label.toLowerCase().indexOf(gateQueryNorm) !== -1
+  ), [gateQueryNorm]);
+
+  // ---------- Keyboard ----------
+  //   Ctrl/Cmd+Z undo · Ctrl+Y / Ctrl+Shift+Z redo · F fit to view
+  //   R reset view · Delete/Backspace remove selected component · Esc deselect
   useEffect(() => {
     const onKey = (e) => {
-      if (e.key !== 'Delete' && e.key !== 'Backspace') return;
-      const id = selectedRef.current;
-      if (!id) return;
-      e.preventDefault();
-      dispatch({ type: 'delete-node', id });
-      setSelectedId(null);
+      const t = e.target;
+      const tag = t && t.tagName ? t.tagName : '';
+      const isRange = tag === 'INPUT' && t.type === 'range';
+      const typing = (tag === 'INPUT' && !isRange) || tag === 'TEXTAREA' || tag === 'SELECT' ||
+        (t && t.isContentEditable === true);
+      if (typing) return;
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+      if (mod && key === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) redo(); else undo();
+        return;
+      }
+      if (mod && key === 'y') {
+        e.preventDefault();
+        redo();
+        return;
+      }
+      if (mod || e.altKey) return;
+      if (key === 'f') {
+        e.preventDefault();
+        fitToView(nodesRef.current);
+        return;
+      }
+      if (key === 'r') {
+        e.preventDefault();
+        resetView();
+        return;
+      }
+      if (key === 'Escape') {
+        setSelectedId(null);
+        return;
+      }
+      if (key === 'Delete' || key === 'Backspace') {
+        if (!selectedRef.current) return;
+        e.preventDefault();
+        deleteSelected();
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [undo, redo, fitToView, resetView, deleteSelected]);
 
   // ============================================================
   // Pointer engine (DOM level, capture phase)
@@ -824,6 +1454,65 @@ export default function Sandbox3D({ onSwitchMode }) {
       return apiRef.current.raycaster.ray.intersectPlane(dragPlane, hitPoint) ? hitPoint : null;
     }
 
+    // ---- hover tooltip (only setState when the hovered target changes) ----
+    let hoverRaf = 0;
+    let hoverCX = 0;
+    let hoverCY = 0;
+    function setHoverInfo(next) {
+      const key = next ? next.key : null;
+      if (hoverKeyRef.current === key) return;
+      hoverKeyRef.current = key;
+      setHover(next);
+    }
+    function hoverAt(clientX, clientY) {
+      const api = apiRef.current;
+      const rect = wrapRect();
+      if (!api || !rect) return;
+      if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) {
+        setHoverInfo(null);
+        return;
+      }
+      const ns = nodesRef.current;
+      const port = nearestPort(clientX, clientY, PORT_PICK_PX, null);
+      if (port) {
+        let pn = null;
+        for (let i = 0; i < ns.length; i++) if (ns[i].id === port.nodeId) { pn = ns[i]; break; }
+        if (!pn) { setHoverInfo(null); return; }
+        setHoverInfo({
+          key: 'p:' + port.nodeId + ':' + port.dir + ':' + port.port,
+          pos: [port.world.x, port.world.y + 0.26, port.world.z],
+          title: portLabel(pn, port.port, port.dir) + ' · ' + pn.label,
+          hint: port.dir === 'out'
+            ? 'Output pin — drag to an input pin to wire'
+            : 'Input pin — drag to an output pin to wire',
+        });
+        return;
+      }
+      const hit = pickAt(clientX, clientY);
+      if (!hit) { setHoverInfo(null); return; }
+      let node = null;
+      for (let i = 0; i < ns.length; i++) if (ns[i].id === hit.id) { node = ns[i]; break; }
+      if (!node) { setHoverInfo(null); return; }
+      const info = componentTooltip(node);
+      const top = node.type === 'INPUT' ? 0.94 : node.type === 'OUTPUT' ? 0.72 : 0.56;
+      setHoverInfo({
+        key: 'n:' + node.id + ':' + node.type + ':' + node.label,
+        pos: [node.x * PX, top, node.y * PX],
+        title: info.title,
+        hint: info.hint,
+      });
+    }
+    function queueHover(clientX, clientY) {
+      hoverCX = clientX;
+      hoverCY = clientY;
+      if (hoverRaf) return;
+      hoverRaf = requestAnimationFrame(() => {
+        hoverRaf = 0;
+        if (gesture) return;
+        hoverAt(hoverCX, hoverCY);
+      });
+    }
+
     function updatePreview(ax, ay, az, bx, by, bz, visible) {
       const mesh = previewRef.current;
       if (!mesh) return;
@@ -891,8 +1580,15 @@ export default function Sandbox3D({ onSwitchMode }) {
         g.raf = 0;
         if (gesture !== g || !g.pending) return;
         const pd = g.pending;
+        g.moved = true;
         dispatch({ type: 'move', id: g.id, x: pd.x, y: pd.y });
       });
+    }
+    // Records one undo step for a completed chip drag (snapshot taken at press).
+    function commitDrag(g) {
+      if (!g.moved) return;
+      recordRef.current(g.histNodes, g.histWires);
+      setBakeTick((t) => t + 1); // re-bake contact shadows for the new layout
     }
 
     function flushDrag(g) {
@@ -906,6 +1602,8 @@ export default function Sandbox3D({ onSwitchMode }) {
       const api = apiRef.current;
       const rect = wrapRect();
       if (!api || !rect || gesture) return;
+      if (rigRef.current) rigRef.current.cancel(); // a camera flight never fights the pointer
+      setHoverInfo(null);
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
 
@@ -955,13 +1653,26 @@ export default function Sandbox3D({ onSwitchMode }) {
         grabDZ: hit.pz - node.y * PX,
         dragging: hit.kind === 'gate', // switches/LEDs only start dragging after slop
         pending: null, raf: 0,
+        // undo snapshot + "actually moved" flag for this gesture
+        histNodes: nodesRef.current, histWires: wiresRef.current, moved: false,
       };
       api.invalidate();
     }
 
     function move(e) {
       const g = gesture;
-      if (!g || e.pointerId !== g.pointerId) return;
+      if (!g) {
+        // No gesture: track what is under the pointer for the hover tooltip.
+        const wrap = wrapRef.current;
+        const tgt = e.target;
+        if (wrap && tgt && typeof tgt.nodeType === 'number' && !wrap.contains(tgt)) {
+          setHoverInfo(null);
+        } else {
+          queueHover(e.clientX, e.clientY);
+        }
+        return;
+      }
+      if (e.pointerId !== g.pointerId) return;
       const api = apiRef.current;
       if (!api) return;
 
@@ -1003,12 +1714,16 @@ export default function Sandbox3D({ onSwitchMode }) {
       if (g.kind === 'drag') {
         if (g.dragging) {
           flushDrag(g);
+          commitDrag(g);
         } else if (g.raf) {
           cancelAnimationFrame(g.raf);
         } else {
           // No drag: a click. Toggle switches; LEDs keep their selection.
           const node = nodesRef.current.find((n) => n.id === g.id);
-          if (node && node.type === 'INPUT') dispatch({ type: 'toggle-input', id: g.id });
+          if (node && node.type === 'INPUT') {
+            recordRef.current(nodesRef.current, wiresRef.current);
+            dispatch({ type: 'toggle-input', id: g.id });
+          }
         }
         setControls(true);
         if (api) api.invalidate();
@@ -1033,6 +1748,7 @@ export default function Sandbox3D({ onSwitchMode }) {
           if (!dup) {
             const id = 'w_' + idCounter.current;
             idCounter.current += 1;
+            recordRef.current(nodesRef.current, wiresRef.current);
             dispatch({
               type: 'add-wire',
               wire: { id, from: outSide.nodeId, fromPort: outSide.port, to: inSide.nodeId, toPort: inSide.port },
@@ -1051,6 +1767,7 @@ export default function Sandbox3D({ onSwitchMode }) {
         const moved = Math.hypot(e.clientX - g.startX, e.clientY - g.startY) > CUT_MIN_PX;
         const hits = moved ? cutHits(g.lines, g.sx, g.sy, cx, cy) : [];
         if (hits.length > 0) {
+          recordRef.current(nodesRef.current, wiresRef.current);
           dispatch({ type: 'cut-wires', ids: hits });
         }
         setCut(null);
@@ -1067,7 +1784,10 @@ export default function Sandbox3D({ onSwitchMode }) {
       gesture = null;
       if (g.kind === 'drag') {
         if (g.raf) cancelAnimationFrame(g.raf);
-        if (g.dragging) flushDrag(g);
+        if (g.dragging) {
+          flushDrag(g);
+          commitDrag(g);
+        }
       }
       if (g.kind === 'wire') updatePreview(0, 0, 0, 0, 0, 0, false);
       if (g.kind === 'cut') setCut(null);
@@ -1082,6 +1802,7 @@ export default function Sandbox3D({ onSwitchMode }) {
     window.addEventListener('blur', cancel); // released outside the window → never leave a gesture stuck
     return () => {
       engineRef.current = null;
+      if (hoverRaf) cancelAnimationFrame(hoverRaf);
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
       window.removeEventListener('pointercancel', cancel);
@@ -1090,6 +1811,7 @@ export default function Sandbox3D({ onSwitchMode }) {
   }, []);
 
   const onDownCapture = useCallback((e) => {
+    if (rigRef.current) rigRef.current.cancel();
     if (engineRef.current) engineRef.current.down(e);
   }, []);
 
@@ -1097,6 +1819,7 @@ export default function Sandbox3D({ onSwitchMode }) {
   // frame is scheduled for wheel zoom as soon as the wheel event arrives
   // (OrbitControls handles the same event right after, before that frame runs).
   const onWheelCapture = useCallback(() => {
+    if (rigRef.current) rigRef.current.cancel(); // user zoom wins over a camera flight
     const api = apiRef.current;
     if (api) api.invalidate();
   }, []);
@@ -1203,6 +1926,68 @@ export default function Sandbox3D({ onSwitchMode }) {
     return out;
   }, [nodes, wires, wireOn]);
 
+  // ---------- Signal pulse trigger ----------
+  // Compares the previous wire -> signal map with the new one and pulses the
+  // wires that are new or changed their value (on-wires first, capped at the
+  // spark pool size). pulseEpoch forces a re-scan after load / import / undo.
+  useEffect(() => {
+    const prev = prevWireRef.current;
+    const next = new Map();
+    const turnedOn = [];
+    const turnedOff = [];
+    for (let i = 0; i < wireList.length; i++) {
+      const w = wireList[i];
+      const v = w.on ? 1 : 0;
+      next.set(w.id, v);
+      if (!prev) continue;
+      const old = prev.get(w.id);
+      if (old === undefined || old !== v) {
+        if (w.on) turnedOn.push({ id: w.id, on: true, a: w.a, b: w.b });
+        else turnedOff.push({ id: w.id, on: false, a: w.a, b: w.b });
+      }
+    }
+    prevWireRef.current = next;
+    if (!prev) return; // first render: baseline only
+    const changed = turnedOn.concat(turnedOff).slice(0, PULSE_POOL);
+    if (changed.length > 0 && pulseRef.current) pulseRef.current.trigger(changed);
+  }, [wireList, pulseEpoch]);
+
+  const clearHover = useCallback(() => {
+    if (hoverKeyRef.current === null) return;
+    hoverKeyRef.current = null;
+    setHover(null);
+  }, []);
+
+  const onGateQuery = useCallback((e) => setGateQuery(e.target.value), []);
+  const onClockHz = useCallback((e) => setClockHz(Number(e.target.value)), []);
+  const onPickFile = useCallback(() => {
+    setIoError('');
+    if (fileInputRef.current) fileInputRef.current.click();
+  }, []);
+  const dismissIoError = useCallback(() => setIoError(''), []);
+  const togglePanel = useCallback(() => setPanelOpen((o) => !o), []);
+  const toggleClock = useCallback(() => setClockRunning((r) => !r), []);
+  const onSearchKey = useCallback((e) => {
+    if (e.key === 'Escape') {
+      e.stopPropagation();
+      setGateQuery('');
+      e.currentTarget.blur();
+    }
+  }, []);
+
+  // Which palette groups have at least one label matching the GATES filter
+  const noFilter = gateQueryNorm.length === 0;
+  const showGroupGates = noFilter || gateMatches('AND') || gateMatches('OR') || gateMatches('NOT') ||
+    gateMatches('NAND') || gateMatches('NOR') || gateMatches('XOR') || gateMatches('XNOR') ||
+    gateMatches('BUFFER') || gateMatches('AND3') || gateMatches('AND4') || gateMatches('OR3') ||
+    gateMatches('OR4') || gateMatches('NAND3') || gateMatches('NOR3') || gateMatches('XOR3') ||
+    gateMatches('PARITY');
+  const showGroupSpecial = noFilter || gateMatches('TRANSMISSION GATE') || gateMatches('TRI-STATE BUF') ||
+    gateMatches('OPEN-COLLECTOR') || gateMatches('SCHMITT TRIGGER') || gateMatches('HALF-ADDER CELL') ||
+    gateMatches('FULL-ADDER CELL');
+  const showGroupIO = noFilter || gateMatches('INPUT SWITCH') || gateMatches('OUTPUT LED');
+  const noGateMatches = !showGroupGates && !showGroupSpecial && !showGroupIO;
+
   const target = CAM_TARGET;
 
   // ============================================================
@@ -1234,40 +2019,62 @@ export default function Sandbox3D({ onSwitchMode }) {
         <section className="ll-section ll-section-gates" aria-label="Gates">
           <div className="ll-section-head">Gates</div>
           <div className="ll-section-body">
-            <div className="ll-gate-grid">
-              <PaletteButton label="AND"  onClick={() => addComponent('AND')} />
-              <PaletteButton label="OR"   onClick={() => addComponent('OR')} />
-              <PaletteButton label="NOT"  onClick={() => addComponent('NOT')} />
-              <PaletteButton label="NAND" onClick={() => addComponent('NAND')} />
-              <PaletteButton label="NOR"  onClick={() => addComponent('NOR')} />
-              <PaletteButton label="XOR"  onClick={() => addComponent('XOR')} />
-              <PaletteButton label="XNOR" onClick={() => addComponent('XNOR')} />
-              <PaletteButton label="BUFFER" onClick={() => addComponent('BUFFER')} />
-              <PaletteButton label="AND3" onClick={() => addComponent('AND3')} />
-              <PaletteButton label="AND4" onClick={() => addComponent('AND4')} />
-              <PaletteButton label="OR3"  onClick={() => addComponent('OR3')} />
-              <PaletteButton label="OR4"  onClick={() => addComponent('OR4')} />
-              <PaletteButton label="NAND3" onClick={() => addComponent('NAND3')} />
-              <PaletteButton label="NOR3" onClick={() => addComponent('NOR3')} />
-              <PaletteButton label="XOR3" onClick={() => addComponent('XOR3')} />
-              <PaletteButton label="PARITY (4-in)" onClick={() => addComponent('PARITY')} />
-            </div>
+            <input
+              type="search"
+              className="ll-search"
+              placeholder="Filter gates…"
+              aria-label="Filter gates and components"
+              value={gateQuery}
+              onChange={onGateQuery}
+              onKeyDown={onSearchKey}
+            />
+            {noGateMatches && (
+              <div className="ll-search-empty">No component matches “{gateQuery.trim()}”.</div>
+            )}
+            {showGroupGates && (
+              <div className="ll-gate-grid">
+                {gateMatches('AND') && <PaletteButton label="AND"  onClick={() => addComponent('AND')} />}
+                {gateMatches('OR') && <PaletteButton label="OR"   onClick={() => addComponent('OR')} />}
+                {gateMatches('NOT') && <PaletteButton label="NOT"  onClick={() => addComponent('NOT')} />}
+                {gateMatches('NAND') && <PaletteButton label="NAND" onClick={() => addComponent('NAND')} />}
+                {gateMatches('NOR') && <PaletteButton label="NOR"  onClick={() => addComponent('NOR')} />}
+                {gateMatches('XOR') && <PaletteButton label="XOR"  onClick={() => addComponent('XOR')} />}
+                {gateMatches('XNOR') && <PaletteButton label="XNOR" onClick={() => addComponent('XNOR')} />}
+                {gateMatches('BUFFER') && <PaletteButton label="BUFFER" onClick={() => addComponent('BUFFER')} />}
+                {gateMatches('AND3') && <PaletteButton label="AND3" onClick={() => addComponent('AND3')} />}
+                {gateMatches('AND4') && <PaletteButton label="AND4" onClick={() => addComponent('AND4')} />}
+                {gateMatches('OR3') && <PaletteButton label="OR3"  onClick={() => addComponent('OR3')} />}
+                {gateMatches('OR4') && <PaletteButton label="OR4"  onClick={() => addComponent('OR4')} />}
+                {gateMatches('NAND3') && <PaletteButton label="NAND3" onClick={() => addComponent('NAND3')} />}
+                {gateMatches('NOR3') && <PaletteButton label="NOR3" onClick={() => addComponent('NOR3')} />}
+                {gateMatches('XOR3') && <PaletteButton label="XOR3" onClick={() => addComponent('XOR3')} />}
+                {gateMatches('PARITY') && <PaletteButton label="PARITY (4-in)" onClick={() => addComponent('PARITY')} />}
+              </div>
+            )}
 
-            <div className="ll-subhead">Special outputs &amp; cells</div>
-            <div className="ll-gate-grid">
-              <PaletteButton label="TRANSMISSION GATE" onClick={() => addComponent('TG')} compact wide />
-              <PaletteButton label="TRI-STATE BUF" onClick={() => addComponent('TRI')} compact />
-              <PaletteButton label="OPEN-COLLECTOR" onClick={() => addComponent('OC')} compact />
-              <PaletteButton label="SCHMITT TRIGGER" onClick={() => addComponent('SCHMITT')} compact />
-              <PaletteButton label="HALF-ADDER CELL" onClick={() => addComponent('HA')} compact />
-              <PaletteButton label="FULL-ADDER CELL" onClick={() => addComponent('FA')} compact />
-            </div>
+            {showGroupSpecial && (
+              <>
+                <div className="ll-subhead">Special outputs &amp; cells</div>
+                <div className="ll-gate-grid">
+                  {gateMatches('TRANSMISSION GATE') && <PaletteButton label="TRANSMISSION GATE" onClick={() => addComponent('TG')} compact wide />}
+                  {gateMatches('TRI-STATE BUF') && <PaletteButton label="TRI-STATE BUF" onClick={() => addComponent('TRI')} compact />}
+                  {gateMatches('OPEN-COLLECTOR') && <PaletteButton label="OPEN-COLLECTOR" onClick={() => addComponent('OC')} compact />}
+                  {gateMatches('SCHMITT TRIGGER') && <PaletteButton label="SCHMITT TRIGGER" onClick={() => addComponent('SCHMITT')} compact />}
+                  {gateMatches('HALF-ADDER CELL') && <PaletteButton label="HALF-ADDER CELL" onClick={() => addComponent('HA')} compact />}
+                  {gateMatches('FULL-ADDER CELL') && <PaletteButton label="FULL-ADDER CELL" onClick={() => addComponent('FA')} compact />}
+                </div>
+              </>
+            )}
 
-            <div className="ll-subhead">I/O</div>
-            <div className="ll-gate-grid">
-              <PaletteButton label="INPUT SWITCH" onClick={() => addComponent('INPUT')} accent />
-              <PaletteButton label="OUTPUT LED" onClick={() => addComponent('OUTPUT')} accent />
-            </div>
+            {showGroupIO && (
+              <>
+                <div className="ll-subhead">I/O</div>
+                <div className="ll-gate-grid">
+                  {gateMatches('INPUT SWITCH') && <PaletteButton label="INPUT SWITCH" onClick={() => addComponent('INPUT')} accent />}
+                  {gateMatches('OUTPUT LED') && <PaletteButton label="OUTPUT LED" onClick={() => addComponent('OUTPUT')} accent />}
+                </div>
+              </>
+            )}
           </div>
         </section>
 
@@ -1308,42 +2115,144 @@ export default function Sandbox3D({ onSwitchMode }) {
 
       {/* ================= Main column ================= */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="flex h-12 shrink-0 items-center gap-3 border-b border-[#334155] bg-[#0F172A] px-4">
-          <button
-            type="button"
-            className="ll-menu-btn"
-            aria-label="Toggle components sidebar"
-            onClick={() => setSidebarOpen((o) => !o)}
-          >
-            ☰
-          </button>
-          <span className="text-xs font-semibold text-slate-400">
-            {nodes.length} components · {wires.length} wires
-          </span>
-          <span className="hidden rounded border border-cyan-900/60 bg-cyan-950/30 px-2 py-0.5 text-[10px] font-bold uppercase tracking-widest text-cyan-300 md:inline">
-            3D
-          </span>
-          {sim.cyclic && (
-            <span className="rounded bg-amber-950/60 px-2 py-0.5 text-[11px] font-semibold text-amber-400">
-              ⚠ Feedback loop — fixpoint settling
+        <header className="ll-tbar">
+          <div className="ll-tbar-left">
+            <button
+              type="button"
+              className="ll-menu-btn"
+              aria-label="Toggle components sidebar"
+              onClick={() => setSidebarOpen((o) => !o)}
+            >
+              ☰
+            </button>
+            <span className="whitespace-nowrap text-xs font-semibold text-slate-400">
+              {nodes.length} components · {wires.length} wires
             </span>
-          )}
-          <div className="ml-auto flex items-center gap-2">
+            <span className="hidden rounded border border-cyan-900/60 bg-cyan-950/30 px-2 py-0.5 text-[10px] font-bold uppercase tracking-widest text-cyan-300 md:inline">
+              3D
+            </span>
+            {sim.cyclic && (
+              <span className="whitespace-nowrap rounded bg-amber-950/60 px-2 py-0.5 text-[11px] font-semibold text-amber-400">
+                ⚠ Feedback loop — fixpoint settling
+              </span>
+            )}
+          </div>
+          <div className="ll-tbar-actions">
+            <button
+              type="button"
+              className="ll-tbtn ll-tbtn-icon"
+              onClick={undo}
+              disabled={!canUndo}
+              title="Undo (Ctrl+Z)"
+              aria-label="Undo"
+            >
+              ↶
+            </button>
+            <button
+              type="button"
+              className="ll-tbtn ll-tbtn-icon"
+              onClick={redo}
+              disabled={!canRedo}
+              title="Redo (Ctrl+Y or Ctrl+Shift+Z)"
+              aria-label="Redo"
+            >
+              ↷
+            </button>
+            <span className="ll-tbar-sep" aria-hidden="true" />
+
+            <button
+              type="button"
+              className="ll-tbtn"
+              onClick={onExport}
+              title="Export the circuit as logiclab-circuit.json"
+            >
+              Export
+            </button>
+            <button
+              type="button"
+              className="ll-tbtn"
+              onClick={onPickFile}
+              title="Import a circuit JSON file exported from LogicLab"
+            >
+              Import
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".json,application/json"
+              className="ll-file-input"
+              onChange={onFilePicked}
+              aria-label="Import circuit JSON file"
+              tabIndex={-1}
+            />
+            <span className="ll-tbar-sep" aria-hidden="true" />
+
+            {/* Clock: drives INPUT switches labelled CLK / CK / CP / EN */}
+            <span className="ll-clock-group">
+              <span
+                className={'ll-clock-dot' + (clockLit ? ' ll-clock-dot-on' : '')}
+                title={clockAvailable ? 'Clock signal (lights while high)' : 'No clock input in this circuit'}
+                aria-hidden="true"
+              />
+              <button
+                type="button"
+                className="ll-tbtn"
+                onClick={stepClock}
+                disabled={!clockAvailable}
+                title={clockAvailable
+                  ? 'Step Clock — one rising edge (1 then 0) on every CLK / EN input'
+                  : 'No clock input here — add an INPUT switch labelled CLK, CK, CP or EN'}
+              >
+                Step Clock
+              </button>
+              <button
+                type="button"
+                className={'ll-tbtn ll-tbtn-icon' + (clockRunning && clockAvailable ? ' ll-tbtn-on' : '')}
+                onClick={toggleClock}
+                disabled={!clockAvailable}
+                title={clockRunning ? 'Pause the clock' : 'Run the clock continuously'}
+                aria-label={clockRunning ? 'Pause clock' : 'Run clock'}
+              >
+                {clockRunning ? '⏸' : '▶'}
+              </button>
+              <input
+                type="range"
+                className="ll-clock-slider"
+                min={CLOCK_MIN_HZ}
+                max={CLOCK_MAX_HZ}
+                step={0.5}
+                value={clockHz}
+                onChange={onClockHz}
+                aria-label="Clock speed in hertz"
+                title={'Clock speed: ' + clockHz + ' Hz'}
+              />
+              <span className="ll-clock-hz">{clockHz} Hz</span>
+            </span>
+            <span className="ll-tbar-sep" aria-hidden="true" />
+
+            <button
+              type="button"
+              className="ll-tbtn"
+              onClick={() => fitToView(nodesRef.current)}
+              title="Fit to View (F) — frame every chip and wire"
+            >
+              Fit to View
+            </button>
+            <button
+              type="button"
+              className="ll-tbtn"
+              onClick={resetView}
+              title="Reset view (R) — return to the default camera"
+            >
+              Reset view
+            </button>
             <button
               type="button"
               onClick={onSwitchMode}
               title="Back to mode selector (2D / 3D)"
-              className="rounded-md border border-[#334155] bg-[#0F172A] px-2.5 py-1.5 text-xs font-semibold text-slate-400 transition-colors hover:border-cyan-600 hover:text-cyan-300"
+              className="ll-tbtn ll-tbtn-ghost"
             >
               Switch mode
-            </button>
-            <button
-              type="button"
-              onClick={resetView}
-              title="Reset the camera to the default view"
-              className="hidden rounded-md border border-[#334155] bg-[#1E293B] px-3 py-1.5 text-xs font-semibold text-slate-300 transition-colors hover:border-cyan-600 hover:text-cyan-300 sm:block"
-            >
-              Reset view
             </button>
             <button
               type="button"
@@ -1359,13 +2268,19 @@ export default function Sandbox3D({ onSwitchMode }) {
             </button>
             <button
               type="button"
-              onClick={() => setPanelOpen((o) => !o)}
-              className="rounded-md border border-[#334155] bg-[#1E293B] px-3 py-1.5 text-xs font-semibold text-slate-300 transition-colors hover:border-cyan-600 hover:text-cyan-300"
+              onClick={togglePanel}
+              className="ll-tbtn"
             >
               {panelOpen ? 'Hide Analysis' : 'Show Analysis'}
             </button>
           </div>
         </header>
+        {ioError && (
+          <div className="ll-io-error" role="alert">
+            <span><strong>Import failed:</strong> {ioError}</span>
+            <button type="button" onClick={dismissIoError} aria-label="Dismiss import error">✕</button>
+          </div>
+        )}
 
         <div className="relative flex min-h-0 flex-1">
           {/* ---------- 3D viewport ---------- */}
@@ -1375,6 +2290,7 @@ export default function Sandbox3D({ onSwitchMode }) {
             style={{ background: '#0B1120' }}
             onPointerDownCapture={onDownCapture}
             onWheelCapture={onWheelCapture}
+            onPointerLeave={clearHover}
             onContextMenu={(e) => e.preventDefault()}
           >
             <Canvas
@@ -1400,17 +2316,19 @@ export default function Sandbox3D({ onSwitchMode }) {
                 enablePan
                 enableRotate
                 minDistance={5}
-                maxDistance={60}
+                maxDistance={90}
                 target={target}
                 mouseButtons={MOUSE_BUTTONS}
               />
               <ControlsLoop />
+              <CameraRig rigRef={rigRef} />
 
               {/* One shadow-casting key light + low ambient fill */}
               <KeyLight cx={focus[0]} cz={focus[1]} />
               <ambientLight intensity={0.55} color="#9DB2D0" />
 
-              {/* Workbench floor + grid */}
+              {/* Workbench floor + grid. Both sit below CONTACT_Y so they are
+                  never captured by the contact-shadow bake pass. */}
               <mesh
                 geometry={GEO.floor}
                 material={MAT.floor}
@@ -1420,22 +2338,33 @@ export default function Sandbox3D({ onSwitchMode }) {
               />
               <gridHelper
                 args={[BENCH.w, 72, '#1E3A57', '#16243A']}
-                position={[BENCH.cx, 0.006, BENCH.cz]}
+                position={[BENCH.cx, GRID_Y, BENCH.cz]}
                 material-opacity={0.55}
                 material-transparent
                 material-depthWrite={false}
                 raycast={NO_RAYCAST}
               />
 
+              {/* Soft contact shadows under every component. The 256² map is
+                  baked on demand — only when the structure (structureKey) or a
+                  chip position (bakeTick) changes — and reused for every frame
+                  in between (one transparent quad in the main pass). */}
+              <ContactShadowMap bakeKey={structureKey + '|' + bakeTick} />
+
               {/* Wires */}
               {wireList.map((w) => (
                 <WireMesh
                   key={w.id}
+                  id={w.id}
                   ax={w.a.x} ay={w.a.y} az={w.a.z}
                   bx={w.b.x} by={w.b.y} bz={w.b.z}
                   on={w.on}
+                  registerWire={registerWire}
+                  unregisterWire={unregisterWire}
                 />
               ))}
+              {/* Signal-pulse sparks: one InstancedMesh, pool of PULSE_POOL */}
+              <Pulses pulseRef={pulseRef} wireMeshesRef={wireMeshesRef} />
 
               {/* Instanced parts: pins, pin tips */}
               <PartInstances
@@ -1529,13 +2458,16 @@ export default function Sandbox3D({ onSwitchMode }) {
                   key={l.key}
                   geometry={GEO.ioLabel}
                   material={ioDecal(l.kind, l.label)}
-                  position={[l.x, 0.014, l.z + 0.86]}
+                  position={[l.x, IO_LABEL_Y, l.z + 0.86]}
                   raycast={NO_RAYCAST}
                 />
               ))}
 
               {/* Wire-drag preview: a unit cylinder stretched between pin and cursor */}
               <WirePreview previewRef={previewRef} />
+
+              {/* Hover tooltip (billboarded DOM label, pointer-events: none) */}
+              <HoverTip hover={hover} />
 
               <AdaptiveDpr />
             </Canvas>
@@ -1548,14 +2480,18 @@ export default function Sandbox3D({ onSwitchMode }) {
             )}
 
             {/* Gesture legend */}
-            <div className="pointer-events-none absolute bottom-3 left-3 z-10 hidden max-w-[540px] rounded-md border border-[#334155]/80 bg-[#0F172A]/85 px-3 py-2 text-[11px] leading-relaxed text-slate-400 lg:block">
+            <div className="pointer-events-none absolute bottom-3 left-3 z-10 hidden max-w-[620px] rounded-md border border-[#334155]/80 bg-[#0F172A]/85 px-3 py-2 text-[11px] leading-relaxed text-slate-400 lg:block">
               <span className="font-semibold text-slate-300">Left-drag</span> empty space: orbit ·{' '}
               <span className="font-semibold text-slate-300">{shiftPan ? 'Middle-drag (Shift held)' : 'Middle-drag or Shift+Middle'}</span>: pan ·{' '}
               <span className="font-semibold text-slate-300">Wheel</span>: zoom at cursor<br />
               <span className="font-semibold text-slate-300">Left-drag</span> a chip: move ·{' '}
               <span className="font-semibold text-slate-300">Drag a pin</span>: wire ·{' '}
               <span className="font-semibold text-red-400">Right-hold</span>: knife ·{' '}
-              <span className="font-semibold text-slate-300">Click</span> a switch: toggle
+              <span className="font-semibold text-slate-300">Click</span> a switch: toggle<br />
+              <span className="font-semibold text-slate-300">F</span>: fit to view ·{' '}
+              <span className="font-semibold text-slate-300">R</span>: reset view ·{' '}
+              <span className="font-semibold text-slate-300">Ctrl+Z</span> / <span className="font-semibold text-slate-300">Ctrl+Y</span>: undo / redo ·{' '}
+              <span className="font-semibold text-slate-300">Delete</span>: remove selected · hover a chip or pin for details
             </div>
           </div>
 

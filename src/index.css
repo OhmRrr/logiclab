@@ -431,3 +431,234 @@ html, body, #root {
     background: rgba(2, 6, 23, 0.6);
   }
 }
+
+/* ============================================================
+   Toolbar, history, clock, search, tooltip and import banner
+   (shared by the 2D and 3D sandboxes)
+   ============================================================ */
+
+/* Header bar that wraps onto two rows when the controls do not fit */
+.ll-tbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  flex: 0 0 auto;
+  min-height: 48px;
+  padding: 6px 16px;
+  border-bottom: 1px solid #334155;
+  background: #0F172A;
+}
+.ll-tbar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.ll-tbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+.ll-tbar-sep {
+  flex: 0 0 auto;
+  width: 1px;
+  height: 20px;
+  margin: 0 2px;
+  background: #334155;
+}
+
+/* Compact toolbar buttons */
+.ll-tbtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  padding: 6px 10px;
+  border: 1px solid #334155;
+  border-radius: 6px;
+  background: #1E293B;
+  color: #CBD5E1;
+  font-family: Inter, system-ui, sans-serif;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.25;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+}
+.ll-tbtn:hover {
+  border-color: #0E7490;
+  color: #67E8F9;
+}
+.ll-tbtn:focus-visible {
+  outline: 2px solid #22D3EE;
+  outline-offset: 1px;
+}
+.ll-tbtn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.ll-tbtn:disabled:hover {
+  border-color: #334155;
+  color: #CBD5E1;
+}
+.ll-tbtn-icon {
+  min-width: 30px;
+  padding: 5px 7px;
+  font-size: 15px;
+  line-height: 1.1;
+}
+.ll-tbtn-on,
+.ll-tbtn-on:hover {
+  border-color: #0891B2;
+  background: rgba(8, 51, 68, 0.45);
+  color: #67E8F9;
+}
+.ll-tbtn-ghost {
+  border-color: #334155;
+  background: #0F172A;
+  color: #94A3B8;
+}
+
+/* Hidden file picker triggered by the Import button */
+.ll-file-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  pointer-events: none;
+}
+
+/* Clock controls (3D toolbar) */
+.ll-clock-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  padding: 2px 8px 2px 7px;
+  border: 1px solid #334155;
+  border-radius: 8px;
+  background: #0B1424;
+}
+.ll-clock-dot {
+  flex: 0 0 auto;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1px solid #475569;
+  background: #1E293B;
+  transition: background-color 0.04s linear, box-shadow 0.04s linear, border-color 0.04s linear;
+}
+.ll-clock-dot-on {
+  border-color: #A5F3FC;
+  background: #22D3EE;
+  box-shadow: 0 0 9px 2px rgba(34, 211, 238, 0.8);
+}
+.ll-clock-slider {
+  width: 72px;
+  margin: 0;
+  accent-color: #22D3EE;
+  cursor: pointer;
+}
+.ll-clock-hz {
+  min-width: 38px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #94A3B8;
+  text-align: right;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+/* GATES search filter */
+.ll-search {
+  display: block;
+  width: 100%;
+  margin: 0 0 8px;
+  padding: 6px 8px;
+  border: 1px solid #334155;
+  border-radius: 6px;
+  background: #0B1424;
+  color: #E2E8F0;
+  font-family: Inter, system-ui, sans-serif;
+  font-size: 12px;
+  line-height: 1.3;
+  outline: none;
+}
+.ll-search::placeholder { color: #64748B; }
+.ll-search:focus {
+  border-color: #0891B2;
+  box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.15);
+}
+.ll-search-empty {
+  padding: 10px 4px;
+  font-size: 12px;
+  color: #64748B;
+}
+
+/* Import error banner under the toolbar */
+.ll-io-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex: 0 0 auto;
+  padding: 7px 16px;
+  border-bottom: 1px solid rgba(185, 28, 28, 0.55);
+  background: rgba(69, 10, 10, 0.55);
+  color: #FCA5A5;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.ll-io-error strong { color: #F87171; }
+.ll-io-error button {
+  flex: 0 0 auto;
+  padding: 2px 7px;
+  border: 1px solid rgba(185, 28, 28, 0.6);
+  border-radius: 4px;
+  background: transparent;
+  color: #FCA5A5;
+  font-size: 11px;
+  cursor: pointer;
+}
+.ll-io-error button:hover { background: rgba(127, 29, 29, 0.5); color: #FEE2E2; }
+
+/* 3D hover tooltip (Drei <Html>) — never intercepts pointer events */
+.ll-tip-anchor { pointer-events: none !important; }
+.ll-tip {
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  width: max-content;
+  max-width: 250px;
+  padding: 7px 10px;
+  border: 1px solid #334155;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.96);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  color: #E2E8F0;
+  font-family: Inter, system-ui, sans-serif;
+  text-align: left;
+  white-space: nowrap;
+}
+.ll-tip-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: #F8FAFC;
+}
+.ll-tip-hint {
+  margin-top: 2px;
+  max-width: 230px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: #94A3B8;
+  white-space: normal;
+}
