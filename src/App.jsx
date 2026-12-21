@@ -10,7 +10,38 @@ import Sandbox2D from './Sandbox2D.jsx';
 import Landing from './Landing.jsx';
 
 // Three.js + @react-three/fiber + @react-three/drei live ONLY in this chunk.
-const Sandbox3D = lazy(() => import('./three/Sandbox3D.jsx'));
+// After a redeploy the old chunk filenames disappear while a browser or CDN may
+// still hand out the previous index.html. When the dynamic import fails, reload
+// ONCE to pick up fresh HTML (a session flag prevents reload loops).
+const CHUNK_RELOAD_KEY = 'logiclab.chunkReload';
+
+function clearChunkReloadFlag() {
+  try {
+    window.sessionStorage.removeItem(CHUNK_RELOAD_KEY);
+  } catch {
+    // storage unavailable — nothing to clear
+  }
+}
+
+const Sandbox3D = lazy(() =>
+  import('./three/Sandbox3D.jsx').then((mod) => {
+    clearChunkReloadFlag();
+    return mod;
+  }).catch((err) => {
+    let alreadyTried = true;
+    try {
+      alreadyTried = window.sessionStorage.getItem(CHUNK_RELOAD_KEY) === '1';
+      if (!alreadyTried) window.sessionStorage.setItem(CHUNK_RELOAD_KEY, '1');
+    } catch {
+      alreadyTried = false;
+    }
+    if (!alreadyTried) {
+      window.location.reload();
+      return new Promise(() => {}); // stay on the loading card while the page reloads
+    }
+    throw err;
+  })
+);
 
 const MODE_KEY = 'logiclab.mode';
 
@@ -35,10 +66,11 @@ function writeLastMode(mode) {
 class ModeErrorBoundary extends Component {
   constructor(props) {
     super(props);
-    this.state = { failed: false };
+    this.state = { failed: false, detail: '' };
   }
-  static getDerivedStateFromError() {
-    return { failed: true };
+  static getDerivedStateFromError(error) {
+    const detail = error && (error.message || String(error));
+    return { failed: true, detail: detail || 'Unknown error' };
   }
   render() {
     if (this.state.failed) {
@@ -49,13 +81,27 @@ class ModeErrorBoundary extends Component {
             It needs WebGL and its bundle is fetched on demand. Make sure WebGL is enabled in this
             browser and that you are online, then try again — the 2D sandbox is unaffected.
           </div>
-          <button
-            type="button"
-            onClick={this.props.onBack}
-            className="rounded-md border border-[#334155] bg-[#1E293B] px-4 py-2 text-sm font-semibold text-cyan-300 hover:border-cyan-600"
-          >
-            Back to mode selector
-          </button>
+          {this.state.detail && (
+            <code className="max-w-lg whitespace-pre-wrap break-words rounded-md border border-[#334155] bg-[#0F172A] px-3 py-2 text-left text-[11px] leading-relaxed text-amber-300/90">
+              {this.state.detail}
+            </code>
+          )}
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="rounded-md border border-[#334155] bg-[#1E293B] px-4 py-2 text-sm font-semibold text-slate-200 hover:border-cyan-600 hover:text-cyan-300"
+            >
+              Reload page
+            </button>
+            <button
+              type="button"
+              onClick={this.props.onBack}
+              className="rounded-md border border-[#334155] bg-[#1E293B] px-4 py-2 text-sm font-semibold text-cyan-300 hover:border-cyan-600"
+            >
+              Back to mode selector
+            </button>
+          </div>
         </div>
       );
     }
