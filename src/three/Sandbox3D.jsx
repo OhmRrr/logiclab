@@ -1269,6 +1269,7 @@ export default function Sandbox3D({ onSwitchMode }) {
     return ids;
   }, [nodes]);
   const clockCount = clockInputs.length;
+  const clockAvailable = clockCount > 0; // enables the Step / Run clock buttons
   useEffect(() => { clockIdsRef.current = clockInputs; }, [clockInputs]);
   useEffect(() => { clockHzRef.current = clockHz; }, [clockHz]);
 
