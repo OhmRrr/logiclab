@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 
 import {
-  GATE_DEFS, TWO_INPUT_GATES, simulate, generateTruthTable, withPersistedValues,
+  GATE_DEFS, TWO_INPUT_GATES, MAX_TRUTH_INPUTS, simulate, generateTruthTable, withPersistedValues,
 } from './simulator.js';
 import { PRESETS } from './presets.js';
 import { explainCircuit } from './circuitExplainer.js';
@@ -363,6 +363,7 @@ function CircuitNode({
     const running = node.running !== false;
     return (
       <g transform={'translate(' + node.x + ',' + node.y + ')'}>
+        {selected && <rect className="ll-sel-halo" x={-6} y={-6} width={w + 12} height={h + 12} rx={14} />}
         <g className="gate gate-hitbox"
           onPointerDown={(e) => { if (e.pointerType === 'mouse' && e.button !== 0) return; e.stopPropagation(); e.preventDefault(); capturePointer(e); onSelect(node.id, e); }}>
           <rect width={w} height={h} rx={10}
@@ -432,6 +433,7 @@ function CircuitNode({
     const one = node.type === 'CONST1';
     return (
       <g transform={'translate(' + node.x + ',' + node.y + ')'}>
+        {selected && <rect className="ll-sel-halo" x={-6} y={-6} width={w + 12} height={h + 12} rx={13} />}
         <g className="gate gate-hitbox"
           onPointerDown={(e) => { if (e.pointerType === 'mouse' && e.button !== 0) return; e.stopPropagation(); e.preventDefault(); capturePointer(e); onSelect(node.id, e); }}>
           <rect width={w} height={h} rx={10}
@@ -457,6 +459,7 @@ function CircuitNode({
     const knobX = node.state ? 22 : 4;
     return (
       <g transform={'translate(' + node.x + ',' + node.y + ')'}>
+        {selected && <rect className="ll-sel-halo" x={-6} y={-6} width={w + 12} height={h + 12} rx={13} />}
         <g className="gate gate-hitbox"
           onPointerDown={(e) => { if (e.pointerType === 'mouse' && e.button !== 0) return; e.stopPropagation(); e.preventDefault(); capturePointer(e); onSelect(node.id, e); }}>
           <rect width={w} height={h} rx={10}
@@ -490,6 +493,7 @@ function CircuitNode({
   if (node.type === 'OUTPUT') {
     return (
       <g transform={'translate(' + node.x + ',' + node.y + ')'}>
+        {selected && <rect className="ll-sel-halo" x={-6} y={-6} width={w + 12} height={h + 12} rx={13} />}
         <g className="gate gate-hitbox"
           onPointerDown={(e) => { if (e.pointerType === 'mouse' && e.button !== 0) return; e.stopPropagation(); e.preventDefault(); capturePointer(e); onSelect(node.id, e); }}>
           <rect x={10} width={w - 10} height={h} rx={10}
@@ -530,6 +534,7 @@ function CircuitNode({
   const isBox = node.type === 'HA' || node.type === 'FA';
   return (
     <g transform={'translate(' + node.x + ',' + node.y + ')'}>
+      {selected && <rect className="ll-sel-halo" x={-7} y={-7} width={w + 14} height={h + 14} rx={13} />}
       {nIn >= 1 && (
         <Port nodeId={node.id} portIndex={0} dir="in"
           cx={0} cy={inY(0)}
@@ -587,7 +592,10 @@ function CircuitNode({
 export default function Sandbox2D({ onSwitchMode }) {
   const [nodes, setNodes] = useState([]);
   const [wires, setWires] = useState([]);
-  const [selectedId, setSelectedId] = useState(null);
+  // Multi-selection: any number of gates / INPUT switches / OUTPUT LEDs,
+  // or at most one selected wire when no node is selected.
+  const [selectedIds, setSelectedIds] = useState([]);
+  const [selectedWireId, setSelectedWireId] = useState(null);
   const [panelOpen, setPanelOpen] = useState(true);
   const [sidebarOpen, setSidebarOpen] = useState(false); // drawer toggle, only used below 900px
   const [explainOpen, setExplainOpen] = useState(false);
@@ -598,6 +606,9 @@ export default function Sandbox2D({ onSwitchMode }) {
   const [panning, setPanning] = useState(null); // {startX, startY, panX, panY, pointerId, moved}
   const [zoom, setZoom] = useState(1); // 0.25 .. 4, screen = world * zoom + pan
   const [cut, setCut] = useState(null); // {pointerId, sx, sy, cx, cy, startWorld, curWorld, hits}
+  const [marquee, setMarquee] = useState(null); // {pointerId, sx, sy, cx, cy, moved, additive, startWorld}
+  const [palDrag, setPalDrag] = useState(null); // ghost {type, x, y, over} while dragging from the palette
+  const [palPending, setPalPending] = useState(null); // {type, label, pointerId} pressed palette item
   const [ioError, setIoError] = useState(''); // import error banner text
   const [gateQuery, setGateQuery] = useState(''); // GATES search filter
   const [toast, setToast] = useState(''); // "Added Half Adder (6 nodes, 6 wires)."
@@ -612,10 +623,19 @@ export default function Sandbox2D({ onSwitchMode }) {
   const fileInputRef = useRef(null);
   const dragStartRef = useRef(null); // { nodes, wires } snapshot taken when a chip drag starts
   const dragMovedRef = useRef(false);
+  const selectedIdsRef = useRef([]);
+  const marqueeRef = useRef(null);
+  const palPendingRef = useRef(null); // { type, label, pointerId, startX, startY, dragging }
   useEffect(() => { zoomRef.current = zoom; }, [zoom]);
   useEffect(() => { panRef.current = pan; }, [pan]);
   useEffect(() => { wiresRef.current = wires; }, [wires]);
   useEffect(() => { nodesRef.current = nodes; }, [nodes]);
+  useEffect(() => { selectedIdsRef.current = selectedIds; }, [selectedIds]);
+
+  const clearSelection = useCallback(() => {
+    setSelectedIds([]);
+    setSelectedWireId(null);
+  }, []);
 
   // ---------- Undo / redo (this sandbox's own 50-entry history) ----------
   const {
@@ -653,10 +673,25 @@ export default function Sandbox2D({ onSwitchMode }) {
     return nodePart + '#' + wirePart;
   }, [nodes, wires]);
 
+  // For circuits with more than MAX_TRUTH_INPUTS inputs the table holds the
+  // extra inputs at their current state, so those toggle states are a real
+  // dependency of the table (the first 8 stay free variables).
+  const heldStateKey = useMemo(() => {
+    const ins = [];
+    for (let i = 0; i < nodes.length; i++) if (nodes[i].type === 'INPUT') ins.push(nodes[i]);
+    if (ins.length <= MAX_TRUTH_INPUTS) return '';
+    ins.sort((a, b) => (a.y - b.y) || (a.x - b.x));
+    const parts = [];
+    for (let i = MAX_TRUTH_INPUTS; i < ins.length; i++) {
+      parts.push(ins[i].id + '=' + (ins[i].state ? 1 : 0));
+    }
+    return parts.join('|');
+  }, [nodes]);
+
   const truthTable = useMemo(() => {
     return generateTruthTable(nodes, wires);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [structureKey]);
+  }, [structureKey, heldStateKey]);
 
   // ---------- "Explain this circuit" (computed only while the box is open) ----------
   const explanation = useMemo(() => {
@@ -693,35 +728,103 @@ export default function Sandbox2D({ onSwitchMode }) {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
   }, []);
 
-  // ---------- Palette: add component at canvas center ----------
-  const addComponent = useCallback((type) => {
-    const rect = svgRef.current ? svgRef.current.getBoundingClientRect() : { width: 1200, height: 800 };
-    const cx = snap((rect.width / 2 - pan.x) / zoom - GATE_W / 2 + (idCounter.current % 7) * 40);
-    const cy = snap((rect.height / 2 - pan.y) / zoom - GATE_H / 2 + (idCounter.current % 5) * 50 - 100);
+  // ---------- Palette: drag a component from the sidebar onto the canvas ----------
+  // There is NO click-to-add path: pressing a palette button only starts a
+  // pending drag. Once the pointer travels PAL_DRAG_THRESHOLD screen px a
+  // ghost follows the cursor; releasing over the canvas places the component
+  // centred on the cursor (grid-snapped), selects it and records one undo
+  // step. Releasing outside the canvas (or a plain click) adds nothing.
+  const PAL_DRAG_THRESHOLD = 4;
 
+  // Build a fresh node object of `type` at world position (x, y).
+  const buildNode = useCallback((type, x, y) => {
+    const n = idCounter.current;
     let node;
     if (type === 'INPUT') {
-      node = { id: 'in_' + idCounter.current, type, label: 'IN' + idCounter.current, x: cx, y: cy, state: 0 };
+      node = { id: 'in_' + n, type, label: 'IN' + n, x, y, state: 0 };
     } else if (type === 'OUTPUT') {
-      node = { id: 'led_' + idCounter.current, type, label: 'OUT' + idCounter.current, x: cx, y: cy, state: 0 };
+      node = { id: 'led_' + n, type, label: 'OUT' + n, x, y, state: 0 };
     } else if (type === 'PULSE') {
       node = {
-        id: 'pulse_' + idCounter.current, type, label: 'PULSE', x: cx, y: cy,
+        id: 'pulse_' + n, type, label: 'PULSE', x, y,
         state: 0, hz: PULSE_DEFAULT_HZ, running: true,
       };
     } else if (type === 'CONST1' || type === 'CONST0') {
       node = {
-        id: 'src_' + idCounter.current, type, label: type === 'CONST1' ? '1' : '0',
-        x: cx, y: cy, state: type === 'CONST1' ? 1 : 0,
+        id: 'src_' + n, type, label: type === 'CONST1' ? '1' : '0',
+        x, y, state: type === 'CONST1' ? 1 : 0,
       };
     } else {
-      node = { id: 'g_' + idCounter.current, type, label: type, x: cx, y: cy, state: 0 };
+      node = { id: 'g_' + n, type, label: type, x, y, state: 0 };
     }
-    idCounter.current += 1;
-    recordRef.current(nodesRef.current, wiresRef.current);
-    setNodes(prev => prev.concat([node]));
-    setSelectedId(node.id);
-  }, [pan, zoom]);
+    idCounter.current = n + 1;
+    return node;
+  }, []);
+
+  const startPaletteDrag = useCallback((type, label, e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    palPendingRef.current = {
+      type, label, pointerId: e.pointerId,
+      startX: e.clientX, startY: e.clientY, dragging: false,
+    };
+    setPalPending({ type, label, pointerId: e.pointerId });
+  }, []);
+
+  const palPendingActive = !!palPending;
+  useEffect(() => {
+    if (!palPendingActive) return;
+    const overCanvas = (clientX, clientY) => {
+      const el = svgRef.current;
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      return clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom;
+    };
+    const onMove = (e) => {
+      const p = palPendingRef.current;
+      if (!p || e.pointerId !== p.pointerId) return;
+      const travel = Math.abs(e.clientX - p.startX) + Math.abs(e.clientY - p.startY);
+      if (!p.dragging && travel < PAL_DRAG_THRESHOLD) return;
+      p.dragging = true;
+      setPalDrag({ type: p.type, x: e.clientX, y: e.clientY, over: overCanvas(e.clientX, e.clientY) });
+    };
+    const finish = (e, cancelled) => {
+      const p = palPendingRef.current;
+      if (!p || e.pointerId !== p.pointerId) return;
+      palPendingRef.current = null;
+      setPalPending(null);
+      setPalDrag(null);
+      if (cancelled || !p.dragging) return; // plain click or cancelled: nothing added
+      const el = svgRef.current;
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      const inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+      if (!inside) return; // dropped outside the canvas: cancel
+      const box = nodeBox(p.type);
+      const panNow = panRef.current;
+      const zoomNow = zoomRef.current;
+      // Same screen -> world mapping as getSvgPoint(), read from refs so the
+      // drop always uses the live pan / zoom.
+      const wx = (e.clientX - r.left - panNow.x) / zoomNow;
+      const wy = (e.clientY - r.top - panNow.y) / zoomNow;
+      const node = buildNode(p.type, snap(wx - box.w / 2), snap(wy - box.h / 2));
+      recordRef.current(nodesRef.current, wiresRef.current);
+      setNodes(prev => prev.concat([node]));
+      setSelectedIds([node.id]);
+      setSelectedWireId(null);
+    };
+    const onUp = (e) => finish(e, false);
+    const onCancel = (e) => finish(e, true);
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+    };
+  }, [palPendingActive, buildNode]);
 
   // Always-fresh pending wire for pointerup hit-testing
   const pendingWireRef = useRef(null);
@@ -730,6 +833,9 @@ export default function Sandbox2D({ onSwitchMode }) {
   // ---------- Node move drag (Pointer Events + capture) ----------
   // Started ONLY by the gate body (never by a port). Ports stop propagation
   // so the two drag types can never run at the same time.
+  // Group drag: pressing a node that is already part of the selection drags
+  // every selected node by the same delta; pressing an unselected node moves
+  // just that node and clears the rest of the selection.
   const handleNodePointerDown = useCallback((id, e) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     const node = nodes.find(n => n.id === id);
@@ -737,11 +843,25 @@ export default function Sandbox2D({ onSwitchMode }) {
     const p = getSvgPoint(e.clientX, e.clientY);
     setPendingWire(null);
     setPanning(null);
+    setMarquee(null);
+    setSelectedWireId(null);
+    const current = selectedIdsRef.current;
+    const ids = current.indexOf(id) !== -1 ? current.slice() : [id];
+    if (ids.length === 1) setSelectedIds(ids);
+    const anchors = {};
+    const live = nodesRef.current;
+    for (let i = 0; i < ids.length; i++) {
+      for (let j = 0; j < live.length; j++) {
+        if (live[j].id === ids[i]) { anchors[ids[i]] = { x: live[j].x, y: live[j].y }; break; }
+      }
+    }
     // snapshot for undo: recorded on pointer-up only if the chip actually moved
     dragStartRef.current = { nodes: nodesRef.current, wires: wiresRef.current };
     dragMovedRef.current = false;
-    setDrag({ id, dx: p.x - node.x, dy: p.y - node.y, pointerId: e.pointerId });
-    setSelectedId(id);
+    setDrag({
+      ids, anchors, grabId: id,
+      dx: p.x - node.x, dy: p.y - node.y, pointerId: e.pointerId,
+    });
   }, [nodes, getSvgPoint]);
 
   // ---------- Wire drag: works in both directions ----------
@@ -760,10 +880,11 @@ export default function Sandbox2D({ onSwitchMode }) {
     }
     setDrag(null);
     setPanning(null);
-    setSelectedId(null);
+    setMarquee(null);
+    clearSelection();
     setPendingWire({ from: nodeId, fromPort: portIndex, fromDir: dir, pointerId: e.pointerId });
     setMousePos(getSvgPoint(e.clientX, e.clientY));
-  }, [getSvgPoint]);
+  }, [getSvgPoint, clearSelection]);
 
   // Resolve the port under the cursor at drop time and validate the pair.
   // A wire is always stored output -> input regardless of which end was dragged.
@@ -802,11 +923,19 @@ export default function Sandbox2D({ onSwitchMode }) {
       if (pendingWire && pendingWire.pointerId === e.pointerId) setMousePos(p);
       if (drag && drag.pointerId === e.pointerId) {
         dragMovedRef.current = true;
-        setNodes(prev => prev.map(n =>
-          n.id === drag.id
-            ? { ...n, x: snap(p.x - drag.dx), y: snap(p.y - drag.dy) }
-            : n
-        ));
+        // Grid-snapped target of the grabbed node; every selected node moves
+        // by that same delta, so relative positions inside the group stay put.
+        const grabAnchor = drag.anchors[drag.grabId];
+        const ddx = snap(p.x - drag.dx) - grabAnchor.x;
+        const ddy = snap(p.y - drag.dy) - grabAnchor.y;
+        setNodes(prev => prev.map(n => {
+          const a = drag.anchors[n.id];
+          if (!a) return n;
+          const nx = a.x + ddx;
+          const ny = a.y + ddy;
+          if (n.x === nx && n.y === ny) return n;
+          return { ...n, x: nx, y: ny };
+        }));
       }
       if (panning && panning.pointerId === e.pointerId) {
         setPan({
@@ -904,7 +1033,7 @@ export default function Sandbox2D({ onSwitchMode }) {
         const kill = new Set(ids);
         recordRef.current(nodesRef.current, wiresRef.current);
         setWires(prev => prev.filter(wire => !kill.has(wire.id)));
-        setSelectedId(prev => (prev && kill.has(prev) ? null : prev));
+        setSelectedWireId(prev => (prev && kill.has(prev) ? null : prev));
       }
     };
     const onCancel = (e) => {
@@ -922,6 +1051,90 @@ export default function Sandbox2D({ onSwitchMode }) {
     };
   }, [cutActive, cutWireIds, getScreenPoint, getSvgPoint]);
 
+  // ---------- Left-drag on empty canvas: selection marquee ----------
+  // The rectangle is drawn in screen space (like the knife overlay). On
+  // release, the marquee's two screen corners are converted back to world
+  // space with getSvgPoint(), and every node whose axis-aligned world
+  // bounding box (nodeBox(type) at node.x/node.y) intersects that world box
+  // is selected. A press that never moves is a plain click on empty canvas:
+  // it clears the selection (Shift+click keeps it). Shift+drag adds the hit
+  // nodes to the current selection instead of replacing it.
+  const MARQUEE_MIN_DRAG = 3; // screen px of travel before it counts as a drag
+
+  useEffect(() => { marqueeRef.current = marquee; }, [marquee]);
+  const marqueeActive = !!marquee;
+
+  useEffect(() => {
+    if (!marqueeActive) return;
+    const onMove = (e) => {
+      const m = marqueeRef.current;
+      if (!m || e.pointerId !== m.pointerId) return;
+      const scr = getScreenPoint(e.clientX, e.clientY);
+      const moved = m.moved || Math.abs(scr.x - m.sx) + Math.abs(scr.y - m.sy) > MARQUEE_MIN_DRAG;
+      setMarquee({
+        pointerId: m.pointerId, sx: m.sx, sy: m.sy, cx: scr.x, cy: scr.y,
+        moved, additive: m.additive, startWorld: m.startWorld,
+      });
+    };
+    const onUp = (e) => {
+      const m = marqueeRef.current;
+      if (!m || e.pointerId !== m.pointerId) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return; // wait for the left button
+      const scr = getScreenPoint(e.clientX, e.clientY);
+      const moved = m.moved || Math.abs(scr.x - m.sx) + Math.abs(scr.y - m.sy) > MARQUEE_MIN_DRAG;
+      setMarquee(null);
+      if (!moved) {
+        if (!m.additive) {
+          setSelectedIds([]);
+          setSelectedWireId(null);
+        }
+        return;
+      }
+      const w = getSvgPoint(e.clientX, e.clientY);
+      const mx1 = Math.min(m.startWorld.x, w.x);
+      const mx2 = Math.max(m.startWorld.x, w.x);
+      const my1 = Math.min(m.startWorld.y, w.y);
+      const my2 = Math.max(m.startWorld.y, w.y);
+      const ns = nodesRef.current;
+      const hits = [];
+      for (let i = 0; i < ns.length; i++) {
+        const n = ns[i];
+        const box = nodeBox(n.type);
+        const nx1 = n.x;
+        const ny1 = n.y;
+        const nx2 = n.x + box.w;
+        const ny2 = n.y + box.h;
+        // Axis-aligned bounding-box intersection; touching counts as a hit.
+        if (!(nx2 < mx1 || nx1 > mx2 || ny2 < my1 || ny1 > my2)) hits.push(n.id);
+      }
+      setSelectedWireId(null);
+      if (m.additive) {
+        setSelectedIds(prev => {
+          const next = prev.slice();
+          for (let i = 0; i < hits.length; i++) {
+            if (next.indexOf(hits[i]) === -1) next.push(hits[i]);
+          }
+          return next;
+        });
+      } else {
+        setSelectedIds(hits);
+      }
+    };
+    const onCancel = (e) => {
+      const m = marqueeRef.current;
+      if (!m || e.pointerId !== m.pointerId) return;
+      setMarquee(null);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+    };
+  }, [marqueeActive, getScreenPoint, getSvgPoint]);
+
   const handleCanvasPointerDown = useCallback((e) => {
     if (e.pointerType === 'mouse' && e.button === 2) {
       // Right button: start cut mode immediately (knife appears on press)
@@ -932,18 +1145,38 @@ export default function Sandbox2D({ onSwitchMode }) {
       setPendingWire(null);
       setDrag(null);
       setPanning(null);
+      setMarquee(null);
       setCut({ pointerId: e.pointerId, sx: scr.x, sy: scr.y, cx: scr.x, cy: scr.y, startWorld: w, curWorld: w, hits: [], moved: false });
       return;
     }
-    // Left button on empty canvas, or middle button anywhere: pan
-    if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return;
+    // Middle button anywhere: pan
+    if (e.pointerType === 'mouse' && e.button === 1) {
+      e.preventDefault();
+      capturePointer(e);
+      setPendingWire(null);
+      setDrag(null);
+      setCut(null);
+      setMarquee(null);
+      setPanning({ startX: e.clientX, startY: e.clientY, panX: pan.x, panY: pan.y, pointerId: e.pointerId, button: e.button, moved: false });
+      return;
+    }
+    // Left button on empty canvas: selection marquee. Only reaches here when
+    // the press was NOT on a node, port, wire or the PULSE controls (they
+    // stop propagation / handle their own pointerdown), so their gestures
+    // are untouched.
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
     e.preventDefault();
     capturePointer(e);
-    if (e.button === 0) setSelectedId(null);
+    const scr = getScreenPoint(e.clientX, e.clientY);
+    const w = getSvgPoint(e.clientX, e.clientY);
     setPendingWire(null);
     setDrag(null);
     setCut(null);
-    setPanning({ startX: e.clientX, startY: e.clientY, panX: pan.x, panY: pan.y, pointerId: e.pointerId, button: e.button, moved: false });
+    setPanning(null);
+    setMarquee({
+      pointerId: e.pointerId, sx: scr.x, sy: scr.y, cx: scr.x, cy: scr.y,
+      moved: false, additive: !!e.shiftKey, startWorld: w,
+    });
   }, [pan, getScreenPoint, getSvgPoint]);
 
   // ---------- Wheel = zoom to cursor (native non-passive listener) ----------
@@ -1049,26 +1282,37 @@ export default function Sandbox2D({ onSwitchMode }) {
     recordRef.current(nodesRef.current, wiresRef.current);
     setNodes(prev => prev.filter(n => n.id !== id));
     setWires(prev => prev.filter(w => w.from !== id && w.to !== id));
-    setSelectedId(null);
+    setSelectedIds(prev => prev.filter(x => x !== id));
   }, []);
 
+  // Delete / Backspace: removes every selected node (+ all wires touching
+  // them) in ONE undo step, or the selected wire when the selection is a wire.
   const deleteSelected = useCallback(() => {
-    if (!selectedId) return;
-    // If selected is a wire, delete the wire; else the node.
-    const isWire = wires.some(w => w.id === selectedId);
-    if (!isWire && !nodes.some(n => n.id === selectedId)) return;
-    recordRef.current(nodesRef.current, wiresRef.current);
-    if (isWire) {
-      setWires(prev => prev.filter(w => w.id !== selectedId));
-    } else {
-      setNodes(prev => prev.filter(n => n.id !== selectedId));
-      setWires(prev => prev.filter(w => w.from !== selectedId && w.to !== selectedId));
+    const liveNodes = nodesRef.current;
+    const liveWires = wiresRef.current;
+    const ids = selectedIdsRef.current;
+    const killIds = [];
+    for (let i = 0; i < ids.length; i++) {
+      if (liveNodes.some(n => n.id === ids[i])) killIds.push(ids[i]);
     }
-    setSelectedId(null);
-  }, [selectedId, wires, nodes]);
+    const wireId = selectedWireId;
+    const isWire = killIds.length === 0 && !!wireId && liveWires.some(w => w.id === wireId);
+    if (killIds.length === 0 && !isWire) return;
+    recordRef.current(liveNodes, liveWires);
+    if (isWire) {
+      setWires(prev => prev.filter(w => w.id !== wireId));
+    } else {
+      const kill = new Set(killIds);
+      setNodes(prev => prev.filter(n => !kill.has(n.id)));
+      setWires(prev => prev.filter(w => !kill.has(w.from) && !kill.has(w.to)));
+    }
+    setSelectedIds([]);
+    setSelectedWireId(null);
+  }, [selectedWireId]);
 
   const selectWire = useCallback((id) => {
-    setSelectedId(id);
+    setSelectedIds([]);
+    setSelectedWireId(id);
   }, []);
 
   // ---------- Presets / clear ----------
@@ -1084,31 +1328,35 @@ export default function Sandbox2D({ onSwitchMode }) {
     recordRef.current(nodesRef.current, wiresRef.current);
     setNodes(res.nodes);
     setWires(res.wires);
-    setSelectedId(null);
+    clearSelection();
     setPendingWire(null);
     showToast(addedMessage(preset.label, res));
-  }, [showToast]);
+  }, [showToast, clearSelection]);
 
   const clearCanvas = useCallback(() => {
     if (nodesRef.current.length === 0 && wiresRef.current.length === 0) return;
     recordRef.current(nodesRef.current, wiresRef.current);
     setNodes([]);
     setWires([]);
-    setSelectedId(null);
+    clearSelection();
     setPendingWire(null);
-  }, []);
+  }, [clearSelection]);
 
   // ---------- Undo / redo ----------
   const applySnapshot = useCallback((snap) => {
     setNodes(snap.nodes);
     setWires(snap.wires);
-    setSelectedId(null);
+    clearSelection();
     setPendingWire(null);
     setDrag(null);
     setCut(null);
+    setMarquee(null);
+    palPendingRef.current = null;
+    setPalPending(null);
+    setPalDrag(null);
     dragStartRef.current = null;
     dragMovedRef.current = false;
-  }, []);
+  }, [clearSelection]);
 
   const undo = useCallback(() => {
     const snap = historyUndo(nodesRef.current, wiresRef.current);
@@ -1135,11 +1383,11 @@ export default function Sandbox2D({ onSwitchMode }) {
     recordRef.current(nodesRef.current, wiresRef.current);
     setNodes(res.nodes);
     setWires(res.wires);
-    setSelectedId(null);
+    clearSelection();
     setPendingWire(null);
     setPan({ x: 40, y: 40 });
     idCounter.current += 500;
-  }, []);
+  }, [clearSelection]);
 
   const onFilePicked = useCallback((e) => {
     const input = e.currentTarget;
@@ -1185,11 +1433,16 @@ export default function Sandbox2D({ onSwitchMode }) {
         return;
       }
       if (mod || e.altKey) return;
-      if (key === 'Delete' || key === 'Backspace') deleteSelected();
+      if (key === 'Delete' || key === 'Backspace') { deleteSelected(); return; }
+      if (key === 'Escape') {
+        // Esc: cancel a marquee drag or clear the current selection.
+        if (marqueeRef.current) setMarquee(null);
+        clearSelection();
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [deleteSelected, undo, redo]);
+  }, [deleteSelected, clearSelection, undo, redo]);
 
   // ---------- GATES search filter ----------
   const gateQueryNorm = gateQuery.trim().toLowerCase();
@@ -1261,31 +1514,31 @@ export default function Sandbox2D({ onSwitchMode }) {
                 <div className="ll-subhead">Sources</div>
                 <div className="ll-gate-grid">
                   {(noFilter || gateMatches('PULSE GEN') || gateMatches('CLOCK') || gateMatches('SOURCE')) && (
-                    <PaletteButton label="PULSE GEN" onClick={() => addComponent('PULSE')} accent wide />
+                    <PaletteButton type="PULSE" label="PULSE GEN" onDragStart={startPaletteDrag} accent wide />
                   )}
-                  {gateMatches('CONST 1') && <PaletteButton label="CONST 1" onClick={() => addComponent('CONST1')} compact />}
-                  {gateMatches('CONST 0') && <PaletteButton label="CONST 0" onClick={() => addComponent('CONST0')} compact />}
+                  {gateMatches('CONST 1') && <PaletteButton type="CONST1" label="CONST 1" onDragStart={startPaletteDrag} compact />}
+                  {gateMatches('CONST 0') && <PaletteButton type="CONST0" label="CONST 0" onDragStart={startPaletteDrag} compact />}
                 </div>
               </div>
             )}
             {showGroupGates && (
               <div className="ll-gate-grid">
-                {gateMatches('AND') && <PaletteButton label="AND"  onClick={() => addComponent('AND')} />}
-                {gateMatches('OR') && <PaletteButton label="OR"   onClick={() => addComponent('OR')} />}
-                {gateMatches('NOT') && <PaletteButton label="NOT"  onClick={() => addComponent('NOT')} />}
-                {gateMatches('NAND') && <PaletteButton label="NAND" onClick={() => addComponent('NAND')} />}
-                {gateMatches('NOR') && <PaletteButton label="NOR"  onClick={() => addComponent('NOR')} />}
-                {gateMatches('XOR') && <PaletteButton label="XOR"  onClick={() => addComponent('XOR')} />}
-                {gateMatches('XNOR') && <PaletteButton label="XNOR" onClick={() => addComponent('XNOR')} />}
-                {gateMatches('BUFFER') && <PaletteButton label="BUFFER" onClick={() => addComponent('BUFFER')} />}
-                {gateMatches('AND3') && <PaletteButton label="AND3" onClick={() => addComponent('AND3')} />}
-                {gateMatches('AND4') && <PaletteButton label="AND4" onClick={() => addComponent('AND4')} />}
-                {gateMatches('OR3') && <PaletteButton label="OR3"  onClick={() => addComponent('OR3')} />}
-                {gateMatches('OR4') && <PaletteButton label="OR4"  onClick={() => addComponent('OR4')} />}
-                {gateMatches('NAND3') && <PaletteButton label="NAND3" onClick={() => addComponent('NAND3')} />}
-                {gateMatches('NOR3') && <PaletteButton label="NOR3" onClick={() => addComponent('NOR3')} />}
-                {gateMatches('XOR3') && <PaletteButton label="XOR3" onClick={() => addComponent('XOR3')} />}
-                {gateMatches('PARITY') && <PaletteButton label="PARITY (4-in)" onClick={() => addComponent('PARITY')} />}
+                {gateMatches('AND') && <PaletteButton type="AND" label="AND" onDragStart={startPaletteDrag} />}
+                {gateMatches('OR') && <PaletteButton type="OR" label="OR" onDragStart={startPaletteDrag} />}
+                {gateMatches('NOT') && <PaletteButton type="NOT" label="NOT" onDragStart={startPaletteDrag} />}
+                {gateMatches('NAND') && <PaletteButton type="NAND" label="NAND" onDragStart={startPaletteDrag} />}
+                {gateMatches('NOR') && <PaletteButton type="NOR" label="NOR" onDragStart={startPaletteDrag} />}
+                {gateMatches('XOR') && <PaletteButton type="XOR" label="XOR" onDragStart={startPaletteDrag} />}
+                {gateMatches('XNOR') && <PaletteButton type="XNOR" label="XNOR" onDragStart={startPaletteDrag} />}
+                {gateMatches('BUFFER') && <PaletteButton type="BUFFER" label="BUFFER" onDragStart={startPaletteDrag} />}
+                {gateMatches('AND3') && <PaletteButton type="AND3" label="AND3" onDragStart={startPaletteDrag} />}
+                {gateMatches('AND4') && <PaletteButton type="AND4" label="AND4" onDragStart={startPaletteDrag} />}
+                {gateMatches('OR3') && <PaletteButton type="OR3" label="OR3" onDragStart={startPaletteDrag} />}
+                {gateMatches('OR4') && <PaletteButton type="OR4" label="OR4" onDragStart={startPaletteDrag} />}
+                {gateMatches('NAND3') && <PaletteButton type="NAND3" label="NAND3" onDragStart={startPaletteDrag} />}
+                {gateMatches('NOR3') && <PaletteButton type="NOR3" label="NOR3" onDragStart={startPaletteDrag} />}
+                {gateMatches('XOR3') && <PaletteButton type="XOR3" label="XOR3" onDragStart={startPaletteDrag} />}
+                {gateMatches('PARITY') && <PaletteButton type="PARITY" label="PARITY (4-in)" onDragStart={startPaletteDrag} />}
               </div>
             )}
 
@@ -1293,12 +1546,12 @@ export default function Sandbox2D({ onSwitchMode }) {
               <>
                 <div className="ll-subhead">Special outputs &amp; cells</div>
                 <div className="ll-gate-grid">
-                  {gateMatches('TRANSMISSION GATE') && <PaletteButton label="TRANSMISSION GATE" onClick={() => addComponent('TG')} compact wide />}
-                  {gateMatches('TRI-STATE BUF') && <PaletteButton label="TRI-STATE BUF" onClick={() => addComponent('TRI')} compact />}
-                  {gateMatches('OPEN-COLLECTOR') && <PaletteButton label="OPEN-COLLECTOR" onClick={() => addComponent('OC')} compact />}
-                  {gateMatches('SCHMITT TRIGGER') && <PaletteButton label="SCHMITT TRIGGER" onClick={() => addComponent('SCHMITT')} compact />}
-                  {gateMatches('HALF-ADDER CELL') && <PaletteButton label="HALF-ADDER CELL" onClick={() => addComponent('HA')} compact />}
-                  {gateMatches('FULL-ADDER CELL') && <PaletteButton label="FULL-ADDER CELL" onClick={() => addComponent('FA')} compact />}
+                  {gateMatches('TRANSMISSION GATE') && <PaletteButton type="TG" label="TRANSMISSION GATE" onDragStart={startPaletteDrag} compact wide />}
+                  {gateMatches('TRI-STATE BUF') && <PaletteButton type="TRI" label="TRI-STATE BUF" onDragStart={startPaletteDrag} compact />}
+                  {gateMatches('OPEN-COLLECTOR') && <PaletteButton type="OC" label="OPEN-COLLECTOR" onDragStart={startPaletteDrag} compact />}
+                  {gateMatches('SCHMITT TRIGGER') && <PaletteButton type="SCHMITT" label="SCHMITT TRIGGER" onDragStart={startPaletteDrag} compact />}
+                  {gateMatches('HALF-ADDER CELL') && <PaletteButton type="HA" label="HALF-ADDER CELL" onDragStart={startPaletteDrag} compact />}
+                  {gateMatches('FULL-ADDER CELL') && <PaletteButton type="FA" label="FULL-ADDER CELL" onDragStart={startPaletteDrag} compact />}
                 </div>
               </>
             )}
@@ -1307,8 +1560,8 @@ export default function Sandbox2D({ onSwitchMode }) {
               <>
                 <div className="ll-subhead">I/O</div>
                 <div className="ll-gate-grid">
-                  {gateMatches('INPUT SWITCH') && <PaletteButton label="INPUT SWITCH" onClick={() => addComponent('INPUT')} accent />}
-                  {gateMatches('OUTPUT LED') && <PaletteButton label="OUTPUT LED" onClick={() => addComponent('OUTPUT')} accent />}
+                  {gateMatches('INPUT SWITCH') && <PaletteButton type="INPUT" label="INPUT SWITCH" onDragStart={startPaletteDrag} accent />}
+                  {gateMatches('OUTPUT LED') && <PaletteButton type="OUTPUT" label="OUTPUT LED" onDragStart={startPaletteDrag} accent />}
                 </div>
               </>
             )}
@@ -1375,6 +1628,15 @@ export default function Sandbox2D({ onSwitchMode }) {
             {sim.cyclic && (
               <span className="whitespace-nowrap rounded bg-amber-950/60 px-2 py-0.5 text-[11px] font-semibold text-amber-400">
                 ⚠ Feedback loop — fixpoint settling
+              </span>
+            )}
+            {selectedIds.length > 0 && (
+              <span
+                className="ll-sel-count"
+                data-selection-count={selectedIds.length}
+                title="Drag any selected item to move them together · Delete/Backspace removes them · Esc clears"
+              >
+                {selectedIds.length === 1 ? '1 selected' : selectedIds.length + ' selected'}
               </span>
             )}
           </div>
@@ -1462,6 +1724,17 @@ export default function Sandbox2D({ onSwitchMode }) {
         {toast && (
           <div className="ll-toast" role="status" aria-live="polite">{toast}</div>
         )}
+        {/* Drag ghost for drag-from-palette: follows the cursor in screen space */}
+        {palDrag && (
+          <div
+            className={'ll-pal-ghost' + (palDrag.over ? ' ll-pal-ghost-over' : '')}
+            style={{ left: palDrag.x, top: palDrag.y }}
+            aria-hidden="true"
+          >
+            <PaletteIcon type={palDrag.type} />
+            <span className="ll-pal-label">{palDrag.label}</span>
+          </div>
+        )}
 
         <div className="relative flex min-h-0 flex-1">
           {/* ---------- Canvas ---------- */}
@@ -1475,9 +1748,11 @@ export default function Sandbox2D({ onSwitchMode }) {
               style={{
                 cursor: cut
                   ? 'none'
-                  : panning
-                    ? (panning.moved ? 'grabbing' : 'grab')
-                    : 'default',
+                  : marquee
+                    ? 'crosshair'
+                    : panning
+                      ? (panning.moved ? 'grabbing' : 'grab')
+                      : 'default',
               }}
               onPointerDown={handleCanvasPointerDown}
               onContextMenu={(e) => e.preventDefault()}
@@ -1520,7 +1795,7 @@ export default function Sandbox2D({ onSwitchMode }) {
                       key={w.id}
                       d={d}
                       fill="none"
-                      strokeWidth={selectedId === w.id ? 3 : 2}
+                      strokeWidth={selectedWireId === w.id ? 3 : 2}
                       className={(sig ? 'wire wire-active wire-glow-transition' : 'wire wire-inactive wire-glow-transition') + (cutHover ? ' wire-cut' : '')}
                       markerEnd={sig ? 'url(#arrowActive)' : 'url(#arrowInactive)'}
                       onPointerDown={(e) => { if (e.pointerType === 'mouse' && e.button !== 0) return; e.stopPropagation(); e.preventDefault(); selectWire(w.id); }}
@@ -1549,7 +1824,7 @@ export default function Sandbox2D({ onSwitchMode }) {
                 <NodeLayer
                   nodes={nodes}
                   sim={sim}
-                  selectedId={selectedId}
+                  selectedIds={selectedIds}
                   onSelect={handleNodePointerDown}
                   onPortDown={startWireDrag}
                   onToggleInput={toggleInput}
@@ -1559,6 +1834,20 @@ export default function Sandbox2D({ onSwitchMode }) {
                 />
               </g>
             </svg>
+
+            {/* Selection marquee overlay — screen space, never intercepts the
+                pointer. Thin cyan border + low-opacity fill. */}
+            {marquee && (
+              <svg className="marquee-layer" aria-hidden="true">
+                <rect
+                  className="ll-marquee"
+                  x={Math.min(marquee.sx, marquee.cx)}
+                  y={Math.min(marquee.sy, marquee.cy)}
+                  width={Math.abs(marquee.cx - marquee.sx)}
+                  height={Math.abs(marquee.cy - marquee.sy)}
+                />
+              </svg>
+            )}
 
             {/* Wire cutter overlay — screen space, above gates and wires, never
                 intercepts the pointer. Knife tip sits exactly on the pointer. */}
@@ -1586,10 +1875,13 @@ export default function Sandbox2D({ onSwitchMode }) {
               <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
                 <div className="text-center">
                   <div className="text-sm font-semibold text-slate-500">
-                    Click a component in the sidebar to place it
+                    Drag a component from the sidebar onto the canvas to place it
                   </div>
                   <div className="mt-1 text-xs text-slate-600">
                     Drag between an output port ● and an input port ● to wire components
+                  </div>
+                  <div className="mt-1 text-xs text-slate-600">
+                    Left-drag on empty canvas to select several items · Delete removes them · Esc clears
                   </div>
                 </div>
               </div>
@@ -1611,12 +1903,16 @@ export default function Sandbox2D({ onSwitchMode }) {
 // ============================================================
 // Sidebar buttons — text never wraps (ellipsis is only a safety net; long
 // gate labels get the `compact` class, which drops the font to 11px).
-function PaletteButton({ label, onClick, accent, compact, wide }) {
+// There is NO click handler: pressing a palette item starts a drag
+// (onDragStart) that places the component only when released over the canvas.
+function PaletteButton({ type, label, onDragStart, accent, compact, wide }) {
   return (
     <button
       type="button"
-      onClick={onClick}
-      title={label}
+      title={label + ' — drag onto the canvas to place'}
+      aria-label={label + ' (drag onto the canvas to place)'}
+      onPointerDown={(e) => { if (onDragStart) onDragStart(type, label, e); }}
+      onDragStart={(e) => e.preventDefault()}
       className={
         'll-pal-btn' +
         (accent ? ' ll-pal-btn-accent' : '') +
@@ -1624,8 +1920,258 @@ function PaletteButton({ label, onClick, accent, compact, wide }) {
         (wide ? ' ll-span-2' : '')
       }
     >
-      {label}
+      <PaletteIcon type={type} />
+      <span className="ll-pal-label">{label}</span>
     </button>
+  );
+}
+
+// ============================================================
+// Palette icons — one hardcoded inline SVG per component type.
+// No generated icon list, no .map(): every symbol is explicit JSX.
+// All icons share a 24x16 viewBox; stroke is currentColor so the button
+// hover / accent colours tint them automatically.
+// ============================================================
+function PaletteIcon({ type }) {
+  const ic = {
+    viewBox: '0 0 24 16',
+    width: 24,
+    height: 16,
+    className: 'll-pal-ico',
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: 1.5,
+    strokeLinecap: 'round',
+    strokeLinejoin: 'round',
+    'aria-hidden': 'true',
+    focusable: 'false',
+  };
+  const tx = {
+    fill: 'currentColor',
+    stroke: 'none',
+    fontSize: 9,
+    fontWeight: 700,
+    fontFamily: 'JetBrains Mono, monospace',
+    textAnchor: 'middle',
+  };
+
+  // ----- Sources -----
+  if (type === 'PULSE') {
+    return (
+      <svg {...ic}>
+        <path d="M1 11 H5 V5 H10 V11 H15 V5 H20 V11 H23" />
+      </svg>
+    );
+  }
+  if (type === 'CONST1' || type === 'CONST0') {
+    return (
+      <svg {...ic}>
+        <rect x="4" y="2.5" width="16" height="11" rx="3" />
+        <text x="12" y="11.2" {...tx}>{type === 'CONST1' ? '1' : '0'}</text>
+      </svg>
+    );
+  }
+
+  // ----- Basic gates -----
+  if (type === 'AND') {
+    return (
+      <svg {...ic}>
+        <path d="M1 4 H5 M1 12 H5 M5 2 H11 A6 6 0 0 1 11 14 H5 Z M17 8 H23" />
+      </svg>
+    );
+  }
+  if (type === 'OR') {
+    return (
+      <svg {...ic}>
+        <path d="M1 4 H5 M1 12 H5 M5 2 Q11 2 15 8 Q11 14 5 14 Q8 8 5 2 Z M15 8 H23" />
+      </svg>
+    );
+  }
+  if (type === 'NAND') {
+    return (
+      <svg {...ic}>
+        <path d="M1 4 H4 M1 12 H4 M4 2 H10 A6 6 0 0 1 10 14 H4 Z M19.5 8 H23" />
+        <circle cx="17.8" cy="8" r="1.7" />
+      </svg>
+    );
+  }
+  if (type === 'NOR') {
+    return (
+      <svg {...ic}>
+        <path d="M1 4 H4 M1 12 H4 M4 2 Q10 2 13.6 8 Q10 14 4 14 Q7 8 4 2 Z M17.1 8 H23" />
+        <circle cx="15.4" cy="8" r="1.7" />
+      </svg>
+    );
+  }
+  if (type === 'XOR') {
+    return (
+      <svg {...ic}>
+        <path d="M1 4 H6 M1 12 H6 M2 2 Q5 8 2 14 M6 2 Q12 2 16 8 Q12 14 6 14 Q9 8 6 2 Z M16 8 H23" />
+      </svg>
+    );
+  }
+  if (type === 'XNOR') {
+    return (
+      <svg {...ic}>
+        <path d="M1 4 H5 M1 12 H5 M1 2 Q4 8 1 14 M5 2 Q11 2 14.4 8 Q11 14 5 14 Q8 8 5 2 Z M18 8 H23" />
+        <circle cx="16.3" cy="8" r="1.7" />
+      </svg>
+    );
+  }
+  if (type === 'NOT') {
+    return (
+      <svg {...ic}>
+        <path d="M1 8 H5 M5 2 L16 8 L5 14 Z M19.5 8 H23" />
+        <circle cx="17.8" cy="8" r="1.7" />
+      </svg>
+    );
+  }
+  if (type === 'BUFFER') {
+    return (
+      <svg {...ic}>
+        <path d="M1 8 H5 M5 2 L16.5 8 L5 14 Z M16.5 8 H23" />
+      </svg>
+    );
+  }
+
+  // ----- Multi-input variants: same family silhouette, extra input stubs -----
+  if (type === 'AND3') {
+    return (
+      <svg {...ic}>
+        <path d="M1 3 H5 M1 8 H5 M1 13 H5 M5 2 H11 A6 6 0 0 1 11 14 H5 Z M17 8 H23" />
+      </svg>
+    );
+  }
+  if (type === 'AND4') {
+    return (
+      <svg {...ic}>
+        <path d="M1 2.5 H5 M1 6 H5 M1 10 H5 M1 13.5 H5 M5 2 H11 A6 6 0 0 1 11 14 H5 Z M17 8 H23" />
+      </svg>
+    );
+  }
+  if (type === 'OR3') {
+    return (
+      <svg {...ic}>
+        <path d="M1 3 H5 M1 8 H5 M1 13 H5 M5 2 Q11 2 15 8 Q11 14 5 14 Q8 8 5 2 Z M15 8 H23" />
+      </svg>
+    );
+  }
+  if (type === 'OR4') {
+    return (
+      <svg {...ic}>
+        <path d="M1 2.5 H5 M1 6 H5 M1 10 H5 M1 13.5 H5 M5 2 Q11 2 15 8 Q11 14 5 14 Q8 8 5 2 Z M15 8 H23" />
+      </svg>
+    );
+  }
+  if (type === 'NAND3') {
+    return (
+      <svg {...ic}>
+        <path d="M1 3 H4 M1 8 H4 M1 13 H4 M4 2 H10 A6 6 0 0 1 10 14 H4 Z M19.5 8 H23" />
+        <circle cx="17.8" cy="8" r="1.7" />
+      </svg>
+    );
+  }
+  if (type === 'NOR3') {
+    return (
+      <svg {...ic}>
+        <path d="M1 3 H4 M1 8 H4 M1 13 H4 M4 2 Q10 2 13.6 8 Q10 14 4 14 Q7 8 4 2 Z M17.1 8 H23" />
+        <circle cx="15.4" cy="8" r="1.7" />
+      </svg>
+    );
+  }
+  if (type === 'XOR3') {
+    return (
+      <svg {...ic}>
+        <path d="M1 3 H6 M1 8 H6 M1 13 H6 M2 2 Q5 8 2 14 M6 2 Q12 2 16 8 Q12 14 6 14 Q9 8 6 2 Z M16 8 H23" />
+      </svg>
+    );
+  }
+  if (type === 'PARITY') {
+    return (
+      <svg {...ic}>
+        <path d="M1 2.5 H5.8 M1 6 H5.8 M1 10 H5.8 M1 13.5 H5.8 M1.6 2 Q4.6 8 1.6 14 M3.2 2 Q6.2 8 3.2 14 M6.6 2 Q12 2 15.2 8 Q12 14 6.6 14 Q9.2 8 6.6 2 Z M15.2 8 H23" />
+      </svg>
+    );
+  }
+
+  // ----- Special outputs & cells (chip icon family) -----
+  if (type === 'TG') {
+    // Transmission gate: two opposing triangles (bowtie) with a centre node
+    return (
+      <svg {...ic}>
+        <path d="M2 2 L10 8 L2 14 Z M22 2 L14 8 L22 14 Z" />
+        <circle cx="12" cy="8" r="1.5" />
+      </svg>
+    );
+  }
+  if (type === 'TRI') {
+    // Tri-state buffer: triangle + output bubble + enable line from below
+    return (
+      <svg {...ic}>
+        <path d="M1 8 H4 M4 2 L14.5 8 L4 14 Z M9 15.5 V11.6 M17.9 8 H23" />
+        <circle cx="16.2" cy="8" r="1.7" />
+      </svg>
+    );
+  }
+  if (type === 'OC') {
+    // Open-collector inverter: triangle + bubble + open-collector diamond
+    return (
+      <svg {...ic}>
+        <path d="M1 8 H4 M4 2 L14 8 L4 14 Z M17.2 10.6 L19.4 12.7 L17.2 14.8 L15 12.7 Z M18.9 8 H23" />
+        <circle cx="16.2" cy="8" r="1.7" />
+      </svg>
+    );
+  }
+  if (type === 'SCHMITT') {
+    // Schmitt trigger: buffer triangle with the hysteresis loop inside
+    return (
+      <svg {...ic}>
+        <path d="M1 8 H5 M5 2 L17 8 L5 14 Z M17 8 H23 M8 10.2 H10.6 V5.8 H13.2" />
+      </svg>
+    );
+  }
+  if (type === 'HA' || type === 'FA') {
+    // Adder cell: chip body with input pins (2 for HA, 3 for FA) and Σ
+    return (
+      <svg {...ic}>
+        <rect x="5" y="2" width="14" height="12" rx="3" />
+        {type === 'HA' ? (
+          <path d="M1 5.5 H5 M1 10.5 H5 M19 5.5 H23 M19 10.5 H23" />
+        ) : (
+          <path d="M1 4 H5 M1 8 H5 M1 12 H5 M19 5.5 H23 M19 10.5 H23" />
+        )}
+        <text x="12" y="11" {...tx}>Σ</text>
+      </svg>
+    );
+  }
+
+  // ----- I/O -----
+  if (type === 'INPUT') {
+    // Lever / toggle switch: two terminals and a raised lever
+    return (
+      <svg {...ic}>
+        <path d="M5.5 10.1 L16.4 4.2" />
+        <circle cx="4" cy="11.5" r="1.6" fill="currentColor" stroke="none" />
+        <circle cx="20" cy="11.5" r="1.6" fill="currentColor" stroke="none" />
+      </svg>
+    );
+  }
+  if (type === 'OUTPUT') {
+    // Bulb: glass circle + screw base
+    return (
+      <svg {...ic}>
+        <circle cx="11" cy="6.2" r="4.2" />
+        <path d="M8.6 10.6 H13.4 M9.2 12.8 H12.8 M10 15 H12 M2.4 3.2 L3.8 4.4 M19.6 3.2 L18.2 4.4" />
+      </svg>
+    );
+  }
+
+  // Fallback (should not be reached for the 2D palette)
+  return (
+    <svg {...ic}>
+      <rect x="4" y="2.5" width="16" height="11" rx="3" />
+      <circle cx="12" cy="8" r="1.8" />
+    </svg>
   );
 }
 
@@ -1646,7 +2192,7 @@ function PresetButton({ label, onClick }) {
 // Node layer — renders each node as explicit JSX (no .map on grid)
 // ============================================================
 function NodeLayer({
-  nodes, sim, selectedId, onSelect, onPortDown, onToggleInput, onDelete,
+  nodes, sim, selectedIds, onSelect, onPortDown, onToggleInput, onDelete,
   onSetPulseHz, onTogglePulseRun,
 }) {
   // We intentionally iterate the *live* node list (circuit contents are
@@ -1658,7 +2204,7 @@ function NodeLayer({
         <CircuitNode
           key={n.id}
           node={n}
-          selected={selectedId === n.id}
+          selected={selectedIds.indexOf(n.id) !== -1}
           signal={sim.values[n.id]}
           onSelect={onSelect}
           onPortDown={onPortDown}
@@ -1674,26 +2220,12 @@ function NodeLayer({
 
 // ============================================================
 // Analysis panel — truth table + SOP expressions
+// Supports up to 8 inputs (256 rows) inside a capped-height scroll box with
+// a sticky two-row header. For circuits with more than 8 inputs the engine
+// tabulates the first 8 inputs and holds the rest at their current state;
+// `table.truncated` / `table.totalInputs` drive the notice below.
 // ============================================================
 function AnalysisPanel({ table, explanation }) {
-  if (table.overflow) {
-    return (
-      <aside className="panel-enter w-72 shrink-0 overflow-y-auto border-l border-[#334155] bg-[#0F172A] p-4 thin-scroll">
-        <div className="text-xs font-semibold text-amber-400">
-          Too many inputs — truth table supports up to 4 (16 rows).
-        </div>
-        {explanation && (
-          <div className="mt-3 rounded-md border border-cyan-900/60 bg-cyan-950/20 p-3">
-            <div className="mb-1 text-xs font-bold text-cyan-300">{explanation.title}</div>
-            {explanation.lines.map((line, i) => (
-              <p key={i} className="mb-1.5 text-[11px] leading-relaxed text-slate-300">{line}</p>
-            ))}
-          </div>
-        )}
-      </aside>
-    );
-  }
-
   const nIn = table.inputs.length;
   const nOut = table.outputs.length;
   const hasCircuit = nIn > 0 && nOut > 0;
@@ -1724,48 +2256,46 @@ function AnalysisPanel({ table, explanation }) {
 
       {hasCircuit && (
         <div className="p-3">
-          <table className="w-full border-collapse font-mono text-xs">
-            <thead>
-              <tr>
-                <TableHead span={nIn} label="INPUTS" />
-                <TableHead span={nOut} label="OUTPUTS" divider />
-              </tr>
-              <tr>
-                <th className="border border-[#334155] bg-[#1E293B] px-1 py-1 text-[10px] font-semibold text-slate-400">
-                  #
-                </th>
-                {table.inputs.map(inp => (
-                  <th key={inp.id} className="border border-[#334155] bg-[#1E293B] px-2 py-1 text-[11px] font-bold text-cyan-300">
-                    {inp.label}
-                  </th>
-                ))}
-                {table.outputs.map(out => (
-                  <th key={out.id} className="border border-[#334155] bg-[#1E293B] px-2 py-1 text-[11px] font-bold text-emerald-300">
-                    {out.label}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {table.rows.map((row, idx) => (
-                <tr key={idx} className={idx % 2 === 0 ? 'bg-[#0B1120]' : 'bg-[#111C31]'}>
-                  <td className="border border-[#334155] px-1 py-1 text-center text-[10px] text-slate-600">
-                    {idx}
-                  </td>
-                  {row.in.map((v, i) => (
-                    <td key={'i' + i} className="border border-[#334155] px-2 py-1 text-center font-semibold text-slate-300">
-                      {v}
-                    </td>
+          {table.truncated && (
+            <div className="ll-tt-note" role="status">
+              Showing first {nIn} inputs ({table.totalInputs} total) — reduce inputs to see the full table
+            </div>
+          )}
+
+          {/* Capped-height scroll container; the two header rows stick to the
+              top (see .ll-tt thead rules in index.css). */}
+          <div className="ll-tt-wrap thin-scroll" data-truth-rows={table.rows.length}>
+            <table className="ll-tt">
+              <thead>
+                <tr>
+                  <TableHead span={nIn + 1} label="INPUTS" />
+                  <TableHead span={nOut} label="OUTPUTS" divider />
+                </tr>
+                <tr>
+                  <th className="ll-tt-th ll-tt-num">#</th>
+                  {table.inputs.map(inp => (
+                    <th key={inp.id} className="ll-tt-th ll-tt-in">{inp.label}</th>
                   ))}
-                  {row.out.map((v, i) => (
-                    <td key={'o' + i} className="border border-[#334155] px-2 py-1 text-center font-bold text-cyan-300">
-                      {v}
-                    </td>
+                  {table.outputs.map(out => (
+                    <th key={out.id} className="ll-tt-th ll-tt-out-h">{out.label}</th>
                   ))}
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {table.rows.map((row, idx) => (
+                  <tr key={idx} className={idx % 2 === 0 ? 'll-tt-even' : 'll-tt-odd'}>
+                    <td className="ll-tt-td ll-tt-num">{idx}</td>
+                    {row.in.map((v, i) => (
+                      <td key={'i' + i} className="ll-tt-td ll-tt-in">{v}</td>
+                    ))}
+                    {row.out.map((v, i) => (
+                      <td key={'o' + i} className={'ll-tt-td ll-tt-out' + (v ? ' ll-tt-out-one' : '')}>{v}</td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
 
           {/* Expressions */}
           <div className="mt-4">
@@ -1793,8 +2323,7 @@ function TableHead({ span, label, divider }) {
   if (span <= 0) return null;
   return (
     <th colSpan={span}
-      className={'border border-[#334155] bg-[#0F172A] px-2 py-1 text-[9px] font-bold uppercase tracking-widest ' +
-        (divider ? 'text-emerald-400/80' : 'text-cyan-400/80')}>
+      className={'ll-tt-th ll-tt-group ' + (divider ? 'll-tt-head-out' : 'll-tt-head-in')}>
       {label}
     </th>
   );

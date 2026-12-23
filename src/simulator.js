@@ -239,7 +239,8 @@ export function withPersistedValues(nodes, values) {
 
 // ------------------------------------------------------------
 // Quine-McCluskey prime implicants + greedy exact cover.
-// Produces a minimal Sum-of-Products for up to 4 variables.
+// Produces a minimal Sum-of-Products (works for up to 8 variables; the
+// bit-masked implicants and exact cover are variable-count agnostic).
 // imp = { mask: don't-care bit positions, bits: fixed bit values }
 // ------------------------------------------------------------
 function qmPrimeImplicants(n, minterms) {
@@ -330,25 +331,42 @@ export function minimizeSOP(varNames, minterms, n) {
 // ------------------------------------------------------------
 // Truth table for the whole circuit.
 // Never mutates the caller's nodes — works on copies.
-// Handles up to 4 inputs (16 rows); returns overflow flag beyond.
+// Up to MAX_TRUTH_INPUTS (8) inputs are tabulated exhaustively: 8 inputs
+// = 256 rows. With more than 8 inputs the table is truncated: the first 8
+// inputs (top-to-bottom, then left-to-right) become the table variables and
+// every remaining INPUT is held at its current `state`, so the outputs are
+// still meaningful ("what the circuit does right now with those inputs
+// fixed"). `truncated` / `totalInputs` tell the caller to show a notice.
+// `overflow` is kept for backwards compatibility and is always false for a
+// produced table.
 // expressions: one minimal SOP per output, as structured terms.
 // ------------------------------------------------------------
+export const MAX_TRUTH_INPUTS = 8;
+
 export function generateTruthTable(nodes, edges) {
-  const empty = { inputs: [], outputs: [], rows: [], expressions: [], overflow: false };
+  const empty = {
+    inputs: [], outputs: [], rows: [], expressions: [],
+    overflow: false, truncated: false, totalInputs: 0,
+  };
   const liveInputs = nodes.filter(n => n.type === 'INPUT');
   const liveOutputs = nodes.filter(n => n.type === 'OUTPUT');
   if (liveInputs.length === 0 || liveOutputs.length === 0) return empty;
-  if (liveInputs.length > 4) {
-    return { inputs: [], outputs: [], rows: [], expressions: [], overflow: true };
-  }
 
   // Stable ordering (top-to-bottom, then left-to-right)
   const sorted = list => list.slice().sort((a, b) => (a.y - b.y) || (a.x - b.x));
-  const inputs = sorted(liveInputs).map(n => ({ ...n }));
+  const allInputs = sorted(liveInputs);
+  const totalInputs = allInputs.length;
+  const truncated = totalInputs > MAX_TRUTH_INPUTS;
+  const variableInputs = truncated ? allInputs.slice(0, MAX_TRUTH_INPUTS) : allInputs;
+  const heldInputs = truncated ? allInputs.slice(MAX_TRUTH_INPUTS) : [];
+  const inputs = variableInputs.map(n => ({ ...n }));
   const outputs = sorted(liveOutputs).map(n => ({ ...n }));
+  // Non-input nodes keep their state; held inputs stay at their current
+  // `state` (copies carry it), so simulate() evaluates them unchanged.
   const others = nodes
     .filter(n => n.type !== 'INPUT' && n.type !== 'OUTPUT')
-    .map(n => ({ ...n }));
+    .map(n => ({ ...n }))
+    .concat(heldInputs.map(n => ({ ...n })));
 
   const simNodes = inputs.concat(others, outputs);
   const n = inputs.length;
@@ -380,5 +398,5 @@ export function generateTruthTable(nodes, edges) {
     };
   });
 
-  return { inputs, outputs, rows, expressions, overflow: false };
+  return { inputs, outputs, rows, expressions, overflow: false, truncated, totalInputs };
 }

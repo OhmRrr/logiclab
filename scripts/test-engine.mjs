@@ -148,20 +148,128 @@ function testTruthTables() {
   console.log((okSum ? 'PASS' : 'FAIL') + ' Half Adder Sum SOP has 2 product terms');
   if (!okSum) failures += 1;
 
-  // 5-input overflow guard
-  const ins = ['A', 'B', 'C', 'D', 'E'].map((l, i) => ({ id: 'i' + i, type: 'INPUT', label: l, x: 0, y: i * 50, state: 0 }));
-  const g = { id: 'g', type: 'AND', label: 'AND', x: 200, y: 0, state: 0 };
-  const o = { id: 'o', type: 'OUTPUT', label: 'O', x: 400, y: 0, state: 0 };
-  const tt5 = generateTruthTable(ins.concat([g, o]), ins.map(n => ({ id: 'w' + n.id, from: n.id, fromPort: 0, to: 'g', toPort: 0 })));
-  console.log((tt5.overflow ? 'PASS' : 'FAIL') + ' 5-input circuit sets overflow guard');
-  if (!tt5.overflow) failures += 1;
+  // ---- 5-, 6- and 8-input circuits (truth table no longer capped at 4) ----
+  // Chain of 2-input AND gates over N input switches: output = AND of all N.
+  const buildAndN = (n) => {
+    const nodes = [];
+    const wires = [];
+    for (let i = 0; i < n; i++) {
+      nodes.push({ id: 'i' + i, type: 'INPUT', label: 'I' + i, x: 0, y: i * 50, state: 0 });
+    }
+    let prevId = 'i0';
+    for (let i = 1; i < n; i++) {
+      const gid = 'g' + i;
+      nodes.push({ id: gid, type: 'AND', label: 'AND', x: 200 + i * 160, y: 0, state: 0 });
+      wires.push({ id: 'w' + i + 'a', from: prevId, fromPort: 0, to: gid, toPort: 0 });
+      wires.push({ id: 'w' + i + 'b', from: 'i' + i, fromPort: 0, to: gid, toPort: 1 });
+      prevId = gid;
+    }
+    nodes.push({ id: 'out', type: 'OUTPUT', label: 'Y', x: 200 + n * 160, y: 0, state: 0 });
+    wires.push({ id: 'wout', from: prevId, fromPort: 0, to: 'out', toPort: 0 });
+    return { nodes, wires };
+  };
+  // Chain of XOR gates over N inputs: output = parity of all N bits.
+  const buildXorN = (n) => {
+    const nodes = [];
+    const wires = [];
+    for (let i = 0; i < n; i++) {
+      nodes.push({ id: 'i' + i, type: 'INPUT', label: 'I' + i, x: 0, y: i * 50, state: 0 });
+    }
+    let prevId = 'i0';
+    for (let i = 1; i < n; i++) {
+      const gid = 'g' + i;
+      nodes.push({ id: gid, type: 'XOR', label: 'XOR', x: 200 + i * 160, y: 0, state: 0 });
+      wires.push({ id: 'w' + i + 'a', from: prevId, fromPort: 0, to: gid, toPort: 0 });
+      wires.push({ id: 'w' + i + 'b', from: 'i' + i, fromPort: 0, to: gid, toPort: 1 });
+      prevId = gid;
+    }
+    nodes.push({ id: 'out', type: 'OUTPUT', label: 'Y', x: 200 + n * 160, y: 0, state: 0 });
+    wires.push({ id: 'wout', from: prevId, fromPort: 0, to: 'out', toPort: 0 });
+    return { nodes, wires };
+  };
 
-  // overflow case for the 4:1 MUX (6 inputs) and 4-bit RCA (9 inputs)
-  const muxOverflow = generateTruthTable(buildMux4().nodes, buildMux4().wires).overflow;
-  const rcaOverflow = generateTruthTable(buildRca4().nodes, buildRca4().wires).overflow;
-  const okOv = muxOverflow && rcaOverflow;
-  console.log((okOv ? 'PASS' : 'FAIL') + ' 4:1 MUX and 4-bit RCA report overflow (no table)');
-  if (!okOv) failures += 1;
+  // 5-input AND: 32 rows, output 1 only for the all-ones row.
+  const c5 = buildAndN(5);
+  const tt5 = generateTruthTable(c5.nodes, c5.wires);
+  let ones5 = 0;
+  for (const r of tt5.rows) ones5 += r.out[0];
+  const ok5 = tt5.rows.length === 32 && tt5.inputs.length === 5 && tt5.outputs.length === 1 &&
+    !tt5.overflow && !tt5.truncated && tt5.totalInputs === 5 && ones5 === 1 &&
+    tt5.rows[0].out[0] === 0 && tt5.rows[31].out[0] === 1 &&
+    tt5.expressions[0].sop.terms.length === 1 && tt5.expressions[0].sop.terms[0].length === 5;
+  console.log((ok5 ? 'PASS' : 'FAIL') + ' 5-input circuit: 32 rows, AND is 1 only at 11111');
+  if (!ok5) failures += 1;
+
+  // 6-input AND (64 rows) and the 4:1 MUX preset (6 inputs -> full table now).
+  const c6 = buildAndN(6);
+  const tt6 = generateTruthTable(c6.nodes, c6.wires);
+  let ones6 = 0;
+  for (const r of tt6.rows) ones6 += r.out[0];
+  const mux6 = generateTruthTable(buildMux4().nodes, buildMux4().wires);
+  const ok6 = tt6.rows.length === 64 && tt6.inputs.length === 6 && ones6 === 1 &&
+    tt6.rows[63].out[0] === 1 && !tt6.truncated && tt6.totalInputs === 6 &&
+    mux6.rows.length === 64 && mux6.inputs.length === 6 && mux6.outputs.length === 1 &&
+    !mux6.overflow && !mux6.truncated && mux6.totalInputs === 6;
+  console.log((ok6 ? 'PASS' : 'FAIL') + ' 6-input circuit: 64 rows (AND6 + 4:1 MUX table)');
+  if (!ok6) failures += 1;
+
+  // 8-input AND: 256 rows, single minterm -> one 8-literal product term.
+  const t0 = Date.now();
+  const c8 = buildAndN(8);
+  const tt8 = generateTruthTable(c8.nodes, c8.wires);
+  const ms8 = Date.now() - t0;
+  let ones8 = 0;
+  for (const r of tt8.rows) ones8 += r.out[0];
+  const sop8 = tt8.expressions[0].sop;
+  const ok8 = tt8.rows.length === 256 && tt8.inputs.length === 8 && ones8 === 1 &&
+    tt8.rows[0].out[0] === 0 && tt8.rows[255].out[0] === 1 &&
+    tt8.rows.every((r, m) => r.in.join('') === m.toString(2).padStart(8, '0')) &&
+    sop8.terms.length === 1 && sop8.terms[0].length === 8 &&
+    sop8.terms[0].every(l => l.neg === false) && !tt8.truncated && tt8.totalInputs === 8;
+  console.log((ok8 ? 'PASS' : 'FAIL') + ' 8-input circuit: 256 rows, AND8 = 1 only at 11111111 (' + ms8 + ' ms)');
+  if (!ok8) failures += 1;
+
+  // 8-input parity: every one of the 256 combinations, 128-term minimal SOP.
+  const t1 = Date.now();
+  const cx8 = buildXorN(8);
+  const ttx8 = generateTruthTable(cx8.nodes, cx8.wires);
+  const msx8 = Date.now() - t1;
+  let parityOk = ttx8.rows.length === 256;
+  for (let m = 0; m < ttx8.rows.length && parityOk; m++) {
+    const row = ttx8.rows[m];
+    let ones = 0;
+    for (let i = 0; i < 8; i++) ones += row.in[i];
+    if (row.out[0] !== (ones % 2)) parityOk = false;
+  }
+  const okX8 = parityOk && ttx8.expressions[0].sop.terms.length === 128;
+  console.log((okX8 ? 'PASS' : 'FAIL') + ' 8-input parity circuit: all 256 rows correct, 128-term SOP (' + msx8 + ' ms)');
+  if (!okX8) failures += 1;
+
+  // > 8 inputs: first 8 become table variables, the rest are held at their
+  // current state; truncated/totalInputs drive the "Showing first 8 inputs" notice.
+  const c10 = buildAndN(10);
+  c10.nodes.find(n => n.id === 'i8').state = 1;
+  c10.nodes.find(n => n.id === 'i9').state = 1;
+  const tt10 = generateTruthTable(c10.nodes, c10.wires);
+  let ones10 = 0;
+  for (const r of tt10.rows) ones10 += r.out[0];
+  const ok10a = tt10.rows.length === 256 && tt10.inputs.length === 8 && tt10.truncated === true &&
+    tt10.totalInputs === 10 && tt10.overflow === false && ones10 === 1 && tt10.rows[255].out[0] === 1 &&
+    tt10.inputs.map(i => i.label).join(',') === 'I0,I1,I2,I3,I4,I5,I6,I7';
+  c10.nodes.find(n => n.id === 'i9').state = 0; // held input at 0 -> AND is always 0
+  const tt10b = generateTruthTable(c10.nodes, c10.wires);
+  let ones10b = 0;
+  for (const r of tt10b.rows) ones10b += r.out[0];
+  const ok10b = tt10b.rows.length === 256 && tt10b.truncated === true && ones10b === 0;
+  console.log((ok10a && ok10b ? 'PASS' : 'FAIL') + ' >8 inputs: 10-input AND truncated to first 8, held inputs at current state');
+  if (!ok10a || !ok10b) failures += 1;
+
+  // 4-bit RCA has 9 inputs -> truncated 256-row table instead of "overflow".
+  const rcaT = generateTruthTable(buildRca4().nodes, buildRca4().wires);
+  const okRca = rcaT.rows.length === 256 && rcaT.inputs.length === 8 && rcaT.truncated === true &&
+    rcaT.totalInputs === 9 && rcaT.overflow === false && rcaT.outputs.length > 0;
+  console.log((okRca ? 'PASS' : 'FAIL') + ' 4-bit RCA (9 inputs): truncated table, totalInputs=9, 256 rows');
+  if (!okRca) failures += 1;
 }
 
 // ---- Gate-level checks for the new component types ----
