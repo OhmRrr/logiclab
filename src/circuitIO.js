@@ -15,6 +15,18 @@ import { GATE_DEFS } from './simulator.js';
 
 export const CIRCUIT_FILE_VERSION = 1;
 export const CIRCUIT_FILENAME = 'logiclab-circuit.json';
+export const PULSE_MIN_HZ = 0.5;
+export const PULSE_MAX_HZ = 10;
+export const PULSE_DEFAULT_HZ = 1;
+
+// Clamp any pulse frequency to the supported 0.5 .. 10 Hz range.
+export function normalizeHz(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return PULSE_DEFAULT_HZ;
+  if (n < PULSE_MIN_HZ) return PULSE_MIN_HZ;
+  if (n > PULSE_MAX_HZ) return PULSE_MAX_HZ;
+  return n;
+}
 const MAX_NODES = 400;
 const MAX_WIRES = 800;
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
@@ -35,7 +47,11 @@ export function exportCircuitObject(nodes, wires) {
   for (let i = 0; i < nodes.length; i++) {
     const n = nodes[i];
     const o = { id: n.id, type: n.type, label: n.label, x: n.x, y: n.y };
-    if (n.type === 'INPUT') o.state = n.state ? 1 : 0;
+    if (n.type === 'INPUT' || n.type === 'PULSE') o.state = n.state ? 1 : 0;
+    if (n.type === 'PULSE') {
+      o.hz = normalizeHz(n.hz);
+      o.running = n.running !== false;
+    }
     if (n.prevValue === 0 || n.prevValue === 1) o.prevValue = n.prevValue;
     outNodes.push(o);
   }
@@ -112,11 +128,25 @@ export function validateCircuit(data) {
     if (raw.prevValue !== undefined && raw.prevValue !== 0 && raw.prevValue !== 1) {
       return { ok: false, error: at + '.prevValue: expected 0 or 1.' };
     }
-    const fallback = raw.type === 'INPUT' ? 'IN' : raw.type === 'OUTPUT' ? 'OUT' : raw.type;
+    if (raw.hz !== undefined && !isFiniteNum(raw.hz)) {
+      return { ok: false, error: at + '.hz: expected a number (0.5 to 10 Hz).' };
+    }
+    if (raw.running !== undefined && typeof raw.running !== 'boolean') {
+      return { ok: false, error: at + '.running: expected true or false.' };
+    }
+    const fallback = raw.type === 'INPUT' ? 'IN'
+      : raw.type === 'OUTPUT' ? 'OUT'
+        : raw.type === 'CONST1' ? '1'
+          : raw.type === 'CONST0' ? '0'
+            : raw.type;
     const label = typeof raw.label === 'string' && raw.label.trim().length > 0
       ? raw.label.trim().slice(0, 24)
       : fallback;
     const node = { id: raw.id, type: raw.type, label, x: raw.x, y: raw.y, state: raw.state === 1 ? 1 : 0 };
+    if (raw.type === 'PULSE') {
+      node.hz = normalizeHz(raw.hz === undefined ? PULSE_DEFAULT_HZ : raw.hz);
+      node.running = raw.running !== false;
+    }
     if (raw.prevValue === 0 || raw.prevValue === 1) node.prevValue = raw.prevValue;
     byId[raw.id] = node;
     nodes.push(node);

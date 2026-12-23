@@ -1,7 +1,12 @@
 // LogicLab engine test — run with: node scripts/test-engine.mjs
 // Covers: all presets (truth-table / sequence verification), truth-table + SOP
 // generation, and the "Explain this circuit" signatures.
-import { simulate, generateTruthTable, evalGate, evalGatePort, GATE_DEFS } from '../src/simulator.js';
+import {
+  simulate, generateTruthTable, evalGate, evalGatePort, GATE_DEFS,
+  withPersistedValues, isSourceType,
+} from '../src/simulator.js';
+import { addCircuit, addedMessage } from '../src/circuitOps.js';
+import { exportCircuitObject, validateCircuit } from '../src/circuitIO.js';
 import {
   buildHalfAdder, buildFullAdder, buildSRLatch, buildMux2, buildDecoder24,
   buildHalfSubtractor, buildFullSubtractor, buildMux4, buildDecoder38, buildDemux14,
@@ -448,10 +453,235 @@ testSequential('JK Flip-Flop (master-slave, rising edge)', buildJKFlipFlop, [
 ]);
 testTFlipFlop();
 
+// ============================================================
+// PULSE generator + constant sources
+// ============================================================
+function testPulse() {
+  let ok = true;
+  const check = (label, cond, detail) => {
+    if (!cond) { ok = false; failures++; console.log('  FAIL Pulse ' + label + ' ' + (detail || '')); }
+  };
+
+  // Catalogue entries
+  check('GATE_DEFS.PULSE', GATE_DEFS.PULSE && GATE_DEFS.PULSE.inputs === 0 && GATE_DEFS.PULSE.outputs === 1, '');
+  check('GATE_DEFS.CONST1', GATE_DEFS.CONST1 && GATE_DEFS.CONST1.inputs === 0 && GATE_DEFS.CONST1.outputs === 1, '');
+  check('GATE_DEFS.CONST0', GATE_DEFS.CONST0 && GATE_DEFS.CONST0.inputs === 0 && GATE_DEFS.CONST0.outputs === 1, '');
+  check('isSourceType', isSourceType('PULSE') && isSourceType('CONST1') && isSourceType('CONST0') && !isSourceType('AND'), '');
+  check('evalGate CONST1', evalGate('CONST1', []) === 1, '');
+  check('evalGate CONST0', evalGate('CONST0', []) === 0, '');
+
+  // 1. PULSE -> NOT -> LED: toggling the generator's state flips the output
+  const pulse = { id: 'pulse_1', type: 'PULSE', label: 'PULSE', x: 0, y: 0, state: 0, hz: 1, running: true };
+  const notGate = { id: 'g_1', type: 'NOT', label: 'NOT', x: 200, y: 0, state: 0 };
+  const led = { id: 'led_1', type: 'OUTPUT', label: 'Y', x: 400, y: 0, state: 0 };
+  let nodes = [pulse, notGate, led];
+  const wires = [
+    { id: 'w_1', from: 'pulse_1', fromPort: 0, to: 'g_1', toPort: 0 },
+    { id: 'w_2', from: 'g_1', fromPort: 0, to: 'led_1', toPort: 0 },
+  ];
+  let v = simulate(nodes, wires).values;
+  check('low half-cycle drives NOT -> 1', v.pulse_1 === 0 && v.g_1 === 1 && v.led_1 === 1, 'Y=' + v.led_1);
+  nodes = nodes.map(n => (n.id === 'pulse_1' ? { ...n, state: 1 } : n)); // rising edge
+  v = simulate(nodes, wires).values;
+  check('high half-cycle drives NOT -> 0', v.pulse_1 === 1 && v.g_1 === 0 && v.led_1 === 0, 'Y=' + v.led_1);
+  // prevValue persistence must never override the PULSE driver level
+  nodes = withPersistedValues(nodes, v).map(n => (n.id === 'pulse_1' ? { ...n, state: 0 } : n));
+  v = simulate(nodes, wires).values;
+  check('driver state beats prevValue', v.pulse_1 === 0 && v.led_1 === 1, 'Y=' + v.led_1);
+
+  // 2. Constant sources: CONST1 AND (NOT CONST0) -> 1, CONST0 -> AND -> 0
+  const c1 = { id: 'c1', type: 'CONST1', label: '1', x: 0, y: 0, state: 0 };
+  const c0 = { id: 'c0', type: 'CONST0', label: '0', x: 0, y: 100, state: 0 };
+  const n0 = { id: 'n0', type: 'NOT', label: 'NOT', x: 200, y: 100, state: 0 };
+  const a1 = { id: 'a1', type: 'AND', label: 'AND', x: 400, y: 50, state: 0 };
+  const a2 = { id: 'a2', type: 'AND', label: 'AND', x: 400, y: 200, state: 0 };
+  const y1 = { id: 'y1', type: 'OUTPUT', label: 'Y1', x: 600, y: 50, state: 0 };
+  const y2 = { id: 'y2', type: 'OUTPUT', label: 'Y2', x: 600, y: 200, state: 0 };
+  const constNodes = [c1, c0, n0, a1, a2, y1, y2];
+  const constWires = [
+    { id: 'cw1', from: 'c0', fromPort: 0, to: 'n0', toPort: 0 },
+    { id: 'cw2', from: 'c1', fromPort: 0, to: 'a1', toPort: 0 },
+    { id: 'cw3', from: 'n0', fromPort: 0, to: 'a1', toPort: 1 },
+    { id: 'cw4', from: 'c1', fromPort: 0, to: 'a2', toPort: 0 },
+    { id: 'cw5', from: 'c0', fromPort: 0, to: 'a2', toPort: 1 },
+    { id: 'cw6', from: 'a1', fromPort: 0, to: 'y1', toPort: 0 },
+    { id: 'cw7', from: 'a2', fromPort: 0, to: 'y2', toPort: 0 },
+  ];
+  v = simulate(constNodes, constWires).values;
+  check('CONST1 AND NOT(CONST0) = 1', v.y1 === 1, 'Y1=' + v.y1);
+  check('CONST1 AND CONST0 = 0', v.y2 === 0, 'Y2=' + v.y2);
+
+  // 3. PULSE wired into a D flip-flop's CLK pin (replaces the CLK switch)
+  const ff = buildDFlipFlop();
+  const clk = ff.nodes.find(n => n.type === 'INPUT' && n.label === 'CLK');
+  const dIn = ff.nodes.find(n => n.type === 'INPUT' && n.label === 'D');
+  const qOut = ff.nodes.find(n => n.type === 'OUTPUT' && n.label === 'Q');
+  const clock = { id: 'pulse_clk', type: 'PULSE', label: 'CLK', x: clk.x, y: clk.y, state: 0, hz: 2, running: true };
+  let ffNodes = ff.nodes.filter(n => n.id !== clk.id).concat([clock]);
+  const ffWires = ff.wires.map(w => (w.from === clk.id ? { ...w, from: clock.id } : w));
+  const drive = (d, level) => {
+    ffNodes = ffNodes.map(n => {
+      if (n.id === dIn.id) return { ...n, state: d ? 1 : 0 };
+      if (n.id === clock.id) return { ...n, state: level ? 1 : 0 };
+      return n;
+    });
+    const res = simulate(ffNodes, ffWires);
+    ffNodes = withPersistedValues(ffNodes, res.values);
+    const qId = qOut.id;
+    return { q: ffNodes.find(n => n.id === qId).prevValue, cyclic: res.cyclic };
+  };
+  let r = drive(0, 0); check('pulse low before edge (settles)', !r.cyclic, 'cyclic=' + r.cyclic);
+  r = drive(0, 1); check('pulse rising edge captures D=0', r.q === 0 && !r.cyclic, 'Q=' + r.q);
+  r = drive(1, 0); check('pulse falling edge holds 0', r.q === 0, 'Q=' + r.q);
+  r = drive(1, 1); check('pulse rising edge captures D=1', r.q === 1 && !r.cyclic, 'Q=' + r.q);
+  r = drive(0, 1); check('D changes while pulse high: Q unchanged', r.q === 1, 'Q=' + r.q);
+  r = drive(0, 0); check('pulse falling edge holds 1', r.q === 1, 'Q=' + r.q);
+  r = drive(0, 1); check('pulse rising edge captures D=0', r.q === 0 && !r.cyclic, 'Q=' + r.q);
+  r = drive(1, 0); r = drive(1, 1); check('pulse rising edge captures D=1 again', r.q === 1, 'Q=' + r.q);
+
+  // 4. PULSE is a source, not a truth-table variable
+  const ttNodes = [
+    { id: 'inA', type: 'INPUT', label: 'A', x: 0, y: 0, state: 0 },
+    { id: 'pulse_tt', type: 'PULSE', label: 'PULSE', x: 0, y: 100, state: 1, hz: 1, running: true },
+    { id: 'and_tt', type: 'AND', label: 'AND', x: 200, y: 50, state: 0 },
+    { id: 'out_tt', type: 'OUTPUT', label: 'Y', x: 400, y: 50, state: 0 },
+  ];
+  const ttWires = [
+    { id: 'tw1', from: 'inA', fromPort: 0, to: 'and_tt', toPort: 0 },
+    { id: 'tw2', from: 'pulse_tt', fromPort: 0, to: 'and_tt', toPort: 1 },
+    { id: 'tw3', from: 'and_tt', fromPort: 0, to: 'out_tt', toPort: 0 },
+  ];
+  const tt = generateTruthTable(ttNodes, ttWires);
+  check('PULSE is not a truth-table input', tt.inputs.length === 1 && tt.inputs[0].label === 'A' && tt.rows.length === 2, 'inputs=' + tt.inputs.length);
+  check('truth table sees PULSE high', tt.rows.length === 2 && tt.rows[0].out[0] === 0 && tt.rows[1].out[0] === 1, JSON.stringify(tt.rows));
+
+  // 5. Export / import keeps hz + running for PULSE (and validates them)
+  const saved = validateCircuit(JSON.parse(JSON.stringify(exportCircuitObject(
+    [pulse, notGate, led], wires
+  ))));
+  const savedPulse = saved.ok ? saved.nodes.find(n => n.id === 'pulse_1') : null;
+  check('export/import PULSE', saved.ok && savedPulse && savedPulse.type === 'PULSE' && savedPulse.hz === 1 && savedPulse.running === true, saved.ok ? JSON.stringify(savedPulse) : saved.error);
+  const badHz = validateCircuit({ app: 'logiclab', version: 1, nodes: [{ id: 'p', type: 'PULSE', x: 0, y: 0, hz: 'fast' }], wires: [] });
+  check('import rejects non-numeric hz', badHz.ok === false, JSON.stringify(badHz));
+
+  console.log((ok ? 'PASS' : 'FAIL') + '  Pulse generator + constant sources (D flip-flop driven by PULSE)');
+  if (!ok) failures += 1;
+}
+
+// ============================================================
+// Additive presets: presets are appended, never replace the canvas
+// ============================================================
+function testAdditivePresets() {
+  let ok = true;
+  const check = (label, cond, detail) => {
+    if (!cond) { ok = false; failures++; console.log('  FAIL Additive ' + label + ' ' + (detail || '')); }
+  };
+  const sameCircuit = (a, b) => a.nodes.length === b.nodes.length && a.wires.length === b.wires.length &&
+    a.nodes.every((n, i) => n.id === b.nodes[i].id) && a.wires.every((w, i) => w.id === b.wires[i].id);
+
+  // 1. Empty canvas gets the preset unshifted
+  const ha = buildHalfAdder();
+  const fa = buildFullAdder();
+  const r1 = addCircuit([], [], ha);
+  check('first preset: counts', r1.addedNodes === ha.nodes.length && r1.addedWires === ha.wires.length && r1.nodes.length === ha.nodes.length && r1.wires.length === ha.wires.length, r1.addedNodes + '/' + r1.addedWires);
+  check('first preset: no offset', r1.offsets.dx === 0 && r1.offsets.dy === 0, JSON.stringify(r1.offsets));
+  check('first preset: identical to built', sameCircuit(r1, ha), '');
+  check('toast text', addedMessage('Half Adder', r1) === 'Added Half Adder (' + ha.nodes.length + ' nodes, ' + ha.wires.length + ' wires).', addedMessage('Half Adder', r1));
+
+  // 2. Second preset is APPENDED to the first (nothing removed)
+  const r2 = addCircuit(r1.nodes, r1.wires, fa);
+  check('second preset: total counts', r2.nodes.length === ha.nodes.length + fa.nodes.length && r2.wires.length === ha.wires.length + fa.wires.length, r2.nodes.length + '/' + r2.wires.length);
+  check('existing half adder untouched', ha.nodes.every((n, i) => r2.nodes[i].id === n.id && r2.nodes[i].x === n.x && r2.nodes[i].y === n.y && r2.nodes[i].type === n.type), '');
+  check('existing wires untouched', ha.wires.every((w, i) => r2.wires[i].id === w.id && r2.wires[i].from === w.from && r2.wires[i].to === w.to), '');
+  const ids = new Set(r2.nodes.map(n => n.id));
+  const wireIds = new Set(r2.wires.map(w => w.id));
+  check('node ids unique', ids.size === r2.nodes.length, ids.size + ' vs ' + r2.nodes.length);
+  check('wire ids unique', wireIds.size === r2.wires.length, wireIds.size + ' vs ' + r2.wires.length);
+  const byId = {};
+  r2.nodes.forEach(n => { byId[n.id] = n; });
+  let wiresValid = true;
+  for (const w of r2.wires) {
+    const fn = byId[w.from], tn = byId[w.to];
+    if (!fn || !tn) { wiresValid = false; break; }
+    if (w.fromPort >= GATE_DEFS[fn.type].outputs || w.toPort >= GATE_DEFS[tn.type].inputs) { wiresValid = false; break; }
+  }
+  check('every wire resolves to valid ports', wiresValid, '');
+  // placement: appended block sits to the right and lower
+  const oldMaxX = Math.max.apply(null, r1.nodes.map(n => n.x));
+  const addedX = r2.nodeIds.map(id => byId[id].x);
+  const addedY = r2.nodeIds.map(id => byId[id].y);
+  const faMinX = Math.min.apply(null, fa.nodes.map(n => n.x));
+  const faMinY = Math.min.apply(null, fa.nodes.map(n => n.y));
+  check('appended block sits right of existing content', Math.min.apply(null, addedX) === Math.ceil((oldMaxX + 80) / 20) * 20 && Math.min.apply(null, addedX) - faMinX === r2.offsets.dx, 'minX=' + Math.min.apply(null, addedX));
+  check('appended block drops 2 grid cells', Math.min.apply(null, addedY) - faMinY === r2.offsets.dy && r2.offsets.dy % 20 === 0 && r2.offsets.dy >= 40, 'dy=' + r2.offsets.dy);
+
+  // 3. Both circuits simulate correctly side by side
+  const block1 = ha.nodes.map(n => n.id);
+  const block2 = r2.nodeIds;
+  const pick = (block, type, label) => r2.nodes.find(n => block.indexOf(n.id) !== -1 && n.type === type && n.label === label);
+  const simWith = (sets) => {
+    const next = r2.nodes.map(n => (Object.prototype.hasOwnProperty.call(sets, n.id) ? { ...n, state: sets[n.id] } : n));
+    return simulate(next, r2.wires).values;
+  };
+  const haA = pick(block1, 'INPUT', 'A').id, haB = pick(block1, 'INPUT', 'B').id;
+  const haSum = pick(block1, 'OUTPUT', 'Sum').id, haCarry = pick(block1, 'OUTPUT', 'Carry').id;
+  const faA = pick(block2, 'INPUT', 'A').id, faB = pick(block2, 'INPUT', 'B').id, faCin = pick(block2, 'INPUT', 'Cin').id;
+  const faSum = pick(block2, 'OUTPUT', 'Sum').id, faCout = pick(block2, 'OUTPUT', 'Cout').id;
+  let vecs = 0;
+  let bothOk = true;
+  for (let m = 0; m < 32; m++) {
+    const a1 = m & 1, b1 = (m >> 1) & 1, a2 = (m >> 2) & 1, b2 = (m >> 3) & 1, c2 = (m >> 4) & 1;
+    const vals = simWith({ [haA]: a1, [haB]: b1, [faA]: a2, [faB]: b2, [faCin]: c2 });
+    const s1 = a1 ^ b1, c1 = a1 & b1;
+    const s2 = a2 ^ b2 ^ c2, co2 = (a2 & b2) | (c2 & (a2 ^ b2));
+    if (vals[haSum] !== s1 || vals[haCarry] !== c1 || vals[faSum] !== s2 || vals[faCout] !== co2) {
+      bothOk = false;
+      console.log('  FAIL Additive simulate m=' + m + ' got HA ' + vals[haSum] + '/' + vals[haCarry] + ' FA ' + vals[faSum] + '/' + vals[faCout]);
+      break;
+    }
+    vecs += 1;
+  }
+  check('both circuits simulate correctly together (' + vecs + ' vectors)', bothOk && vecs === 32, '');
+
+  // 4. Adding the SAME built preset object again regenerates colliding ids
+  const r3 = addCircuit(r2.nodes, r2.wires, ha);
+  const ids3 = new Set(r3.nodes.map(n => n.id));
+  check('collision: node ids unique after re-adding', ids3.size === r3.nodes.length && r3.nodes.length === r2.nodes.length + ha.nodes.length, ids3.size + ' vs ' + r3.nodes.length);
+  check('collision: wire ids unique after re-adding', new Set(r3.wires.map(w => w.id)).size === r3.wires.length, '');
+  check('collision: old ids remapped', r3.nodeIds.every((id, i) => id !== ha.nodes[i].id && id.indexOf(ha.nodes[i].id) === 0), r3.nodeIds.join(','));
+  const byId3 = {};
+  r3.nodes.forEach(n => { byId3[n.id] = n; });
+  const newSet3 = new Set(r3.nodeIds);
+  const oldSet3 = new Set(r2.nodes.map(n => n.id));
+  const newWires3 = r3.wires.slice(r2.wires.length);
+  check('collision: new wires point only to new copies', newWires3.length === ha.wires.length && newWires3.every(w => newSet3.has(w.from) && newSet3.has(w.to) && !oldSet3.has(w.from) && !oldSet3.has(w.to)), '');
+  check('collision: new copy simulates on its own', (() => {
+    const block3 = r3.nodeIds;
+    const find3 = (type, label) => r3.nodes.find(n => block3.indexOf(n.id) !== -1 && n.type === type && n.label === label);
+    const iA = find3('INPUT', 'A').id, iB = find3('INPUT', 'B').id, oS = find3('OUTPUT', 'Sum').id, oC = find3('OUTPUT', 'Carry').id;
+    const sets = { [iA]: 1, [iB]: 1 };
+    const next = r3.nodes.map(n => (Object.prototype.hasOwnProperty.call(sets, n.id) ? { ...n, state: sets[n.id] } : n));
+    const vals = simulate(next, r3.wires).values;
+    return vals[oS] === 0 && vals[oC] === 1 && byId3[iA].id !== pick(block1, 'INPUT', 'A').id;
+  })(), '');
+
+  // 5. Clear Canvas empties everything; the next preset starts fresh at offset 0
+  const cleared = { nodes: [], wires: [] };
+  const afterClear = simulate(cleared.nodes, cleared.wires);
+  check('clear empties the circuit', cleared.nodes.length === 0 && cleared.wires.length === 0 && Object.keys(afterClear.values).length === 0, '');
+  const r4 = addCircuit(cleared.nodes, cleared.wires, ha);
+  check('preset after clear starts fresh', r4.offsets.dx === 0 && r4.offsets.dy === 0 && r4.nodes.length === ha.nodes.length, '');
+
+  console.log((ok ? 'PASS' : 'FAIL') + '  Additive presets (append, id remap, two circuits simulate, clear)');
+  if (!ok) failures += 1;
+}
+
 testSRLatch();
 testGates();
 testTruthTables();
 testExplainer();
+testPulse();
+testAdditivePresets();
 
 console.log(failures === 0 ? 'ALL TESTS PASSED' : failures + ' FAILURES');
 process.exit(failures === 0 ? 0 : 1);

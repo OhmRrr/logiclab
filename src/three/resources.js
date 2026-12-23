@@ -161,6 +161,15 @@ export const MAT = {
   }),
   // spark travelling along a wire during a pulse (unlit, never tone-mapped)
   spark: new THREE.MeshBasicMaterial({ color: '#A5F3FC', toneMapped: false }),
+  // 3D-only Signal Trace mode: every wire / chip on the forward path from the
+  // selected node lights up amber, and slow "probe" sparks loop along it.
+  wireTrace: new THREE.MeshStandardMaterial({
+    color: '#78350F', roughness: 0.5, metalness: 0.05, emissive: '#F59E0B', emissiveIntensity: 1.35,
+  }),
+  chipTrace: new THREE.MeshStandardMaterial({
+    color: '#1F2A3D', roughness: 0.75, metalness: 0.1, emissive: '#B45309', emissiveIntensity: 0.55,
+  }),
+  traceSpark: new THREE.MeshBasicMaterial({ color: '#FDE68A', toneMapped: false }),
   preview: new THREE.MeshStandardMaterial({
     color: '#22D3EE', emissive: '#22D3EE', emissiveIntensity: 0.9, roughness: 0.5, metalness: 0.0,
     transparent: true, opacity: 0.9,
@@ -179,6 +188,7 @@ const DISPLAY = {
   BUFFER: 'BUF', AND3: 'AND3', AND4: 'AND4', OR3: 'OR3', OR4: 'OR4', NAND3: 'NAND3',
   NOR3: 'NOR3', XOR3: 'XOR3', PARITY: 'XOR4', TRI: 'TRI-STATE', OC: 'OPEN-COLL',
   SCHMITT: 'SCHMITT', TG: 'T-GATE', HA: 'HALF ADD', FA: 'FULL ADD',
+  PULSE: 'PULSE', CONST1: 'CONST 1', CONST0: 'CONST 0',
 };
 
 function fitFont(ctx, text, maxWidth, startPx, weight) {
@@ -214,7 +224,9 @@ export function gateLabelTexture(type) {
   const name = DISPLAY[type] || def.label || type;
   const caption = (type === 'HA' || type === 'FA')
     ? 'SUM · CARRY'
-    : def.inputs + ' IN · ' + def.outputs + ' OUT';
+    : type === 'PULSE' ? 'CLOCK SOURCE'
+      : (type === 'CONST1' || type === 'CONST0') ? 'CONSTANT'
+        : def.inputs + ' IN · ' + def.outputs + ' OUT';
   tex = canvasTexture(256, 192, (ctx, w, h) => {
     ctx.clearRect(0, 0, w, h);
     // pin-1 marker
@@ -269,14 +281,25 @@ export function ioLabelTexture(kind, label) {
 export const WIRE_ARCH_MAX = 0.6;     // world units: highest arch above the pins
 export const WIRE_TUBE_SEGMENTS = 20; // tube length subdivisions
 export const WIRE_RADIAL = 6;         // tube cross-section sides
+// 3D-only stacked "lanes": each wire gets a lane (by its index in the circuit)
+// and its arch is raised by lane * WIRE_LANE_STEP, so wires cross at visibly
+// different heights above the bench instead of overlapping in one plane.
+export const WIRE_LANE_COUNT = 4;
+export const WIRE_LANE_STEP = 0.24;
 
-export function wireCurve(a, b) {
+export function wireLane(index) {
+  const i = Number.isFinite(index) ? Math.abs(Math.floor(index)) : 0;
+  return (i % WIRE_LANE_COUNT) * WIRE_LANE_STEP;
+}
+
+export function wireCurve(a, b, lane) {
   const dx = b.x - a.x;
   const dz = b.z - a.z;
   const dist = Math.hypot(dx, dz);
   // Peak height above the pin line. Lifting the control points by 4/3 of the
-  // target puts the curve's apex (t = 0.5) at exactly that height.
-  const arch = Math.min(WIRE_ARCH_MAX, dist * 0.15);
+  // target puts the curve's apex (t = 0.5) at exactly that height. The 3D lane
+  // height is added on top of the base arch.
+  const arch = Math.min(WIRE_ARCH_MAX, dist * 0.15) + Math.max(0, lane || 0);
   const lift = arch * (4 / 3);
   const p0 = new THREE.Vector3(a.x, a.y, a.z);
   const c1 = new THREE.Vector3(a.x + dx / 3, a.y + lift, a.z + dz / 3);
@@ -285,6 +308,6 @@ export function wireCurve(a, b) {
   return new THREE.CubicBezierCurve3(p0, c1, c2, p3);
 }
 
-export function buildWireGeometry(a, b) {
-  return new THREE.TubeGeometry(wireCurve(a, b), WIRE_TUBE_SEGMENTS, 0.038, WIRE_RADIAL, false);
+export function buildWireGeometry(a, b, lane) {
+  return new THREE.TubeGeometry(wireCurve(a, b, lane), WIRE_TUBE_SEGMENTS, 0.038, WIRE_RADIAL, false);
 }

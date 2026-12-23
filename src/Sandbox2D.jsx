@@ -6,7 +6,11 @@ import {
 import { PRESETS } from './presets.js';
 import { explainCircuit } from './circuitExplainer.js';
 import { useCircuitHistory } from './history.js';
-import { CIRCUIT_FILENAME, downloadCircuit, readCircuitFile } from './circuitIO.js';
+import {
+  CIRCUIT_FILENAME, PULSE_DEFAULT_HZ, PULSE_MAX_HZ, PULSE_MIN_HZ,
+  downloadCircuit, normalizeHz, readCircuitFile,
+} from './circuitIO.js';
+import { addCircuit, addedMessage } from './circuitOps.js';
 
 // ============================================================
 // Constants
@@ -16,6 +20,8 @@ const GATE_W = 120;
 const GATE_H = 60;
 const IO_W = 120;
 const IO_H = 44;
+const PULSE_W = 170;   // PULSE GEN chip (square wave icon + slider + play/pause)
+const PULSE_H = 72;
 
 // Hardcoded palette (requirement: no .map() for palette grids)
 const PALETTE_ITEMS = [
@@ -53,10 +59,19 @@ function capturePointer(e) {
   }
 }
 
+// Chip footprint per element type (shared by rendering, ports and wires).
+function nodeBox(type) {
+  if (type === 'INPUT' || type === 'OUTPUT' || type === 'CONST1' || type === 'CONST0') {
+    return { w: IO_W, h: IO_H };
+  }
+  if (type === 'PULSE') return { w: PULSE_W, h: PULSE_H };
+  return { w: GATE_W, h: GATE_H };
+}
+
 function portPos(node, port, isOutput) {
-  const isIO = node.type === 'INPUT' || node.type === 'OUTPUT';
-  const w = isIO ? IO_W : GATE_W;
-  const h = isIO ? IO_H : GATE_H;
+  const box = nodeBox(node.type);
+  const w = box.w;
+  const h = box.h;
   const def = GATE_DEFS[node.type];
   if (isOutput) {
     // Multi-output cells (HA / FA) expose port 0 at 30% and port 1 at 70% height.
@@ -328,12 +343,114 @@ function Port({ nodeId, portIndex, dir, cx, cy, fill, onPortDown }) {
 // ============================================================
 // Node renderer (gates + input switches + output LEDs)
 // ============================================================
-function CircuitNode({ node, selected, signal, onToggleInput, onPortDown, onSelect }) {
-  const isIO = node.type === 'INPUT' || node.type === 'OUTPUT';
-  const w = isIO ? IO_W : GATE_W;
-  const h = isIO ? IO_H : GATE_H;
+function CircuitNode({
+  node, selected, signal, onToggleInput, onPortDown, onSelect,
+  onSetPulseHz, onTogglePulseRun,
+}) {
+  const box = nodeBox(node.type);
+  const w = box.w;
+  const h = box.h;
   const def = GATE_DEFS[node.type];
   const active = signal === 1;
+
+  // ----- PULSE GENERATOR (clock source) -----
+  // Square-wave icon + live state lamp, play/pause button, and a small inline
+  // frequency slider (HTML range inside a foreignObject). The slider / button
+  // stop pointerdown propagation so the chip body does not start dragging and
+  // the canvas does not start panning.
+  if (node.type === 'PULSE') {
+    const hz = normalizeHz(node.hz);
+    const running = node.running !== false;
+    return (
+      <g transform={'translate(' + node.x + ',' + node.y + ')'}>
+        <g className="gate gate-hitbox"
+          onPointerDown={(e) => { if (e.pointerType === 'mouse' && e.button !== 0) return; e.stopPropagation(); e.preventDefault(); capturePointer(e); onSelect(node.id, e); }}>
+          <rect width={w} height={h} rx={10}
+            fill="#1E293B"
+            stroke={selected ? '#22D3EE' : (active ? '#0E7490' : '#334155')}
+            strokeWidth={1.5}
+            className="gate-shape" />
+          {/* square-wave symbol */}
+          <path d="M 10 29 h 7 v -14 h 11 v 14 h 11 v -14 h 7" fill="none"
+            stroke={active ? '#67E8F9' : '#64748B'} strokeWidth={2}
+            strokeLinejoin="round" strokeLinecap="round"
+            style={{ pointerEvents: 'none' }} />
+          <text x={54} y={25} fill="#94A3B8" fontSize={11} fontWeight={700}
+            fontFamily="JetBrains Mono, monospace"
+            style={{ pointerEvents: 'none' }}>PULSE</text>
+          {/* live level lamp */}
+          <circle cx={100} cy={21} r={5}
+            fill={active ? '#22D3EE' : '#0F172A'}
+            stroke={active ? '#67E8F9' : '#334155'} strokeWidth={1.5}
+            className={active ? 'led-on' : ''}
+            style={{ pointerEvents: 'none' }} />
+        </g>
+        {/* play / pause */}
+        <g className="pulse-btn" data-pulse-run={node.id}
+          onPointerDown={(e) => { if (e.pointerType === 'mouse' && e.button !== 0) return; e.stopPropagation(); e.preventDefault(); capturePointer(e); onTogglePulseRun(node.id); }}
+          style={{ cursor: 'pointer' }}>
+          <title>{running ? 'Pause pulse generator' : 'Run pulse generator'}</title>
+          <circle cx={146} cy={21} r={11}
+            fill={running ? '#164E63' : '#0F172A'}
+            stroke={running ? '#22D3EE' : '#475569'} strokeWidth={1.5} />
+          {running ? (
+            <g fill="#67E8F9" style={{ pointerEvents: 'none' }}>
+              <rect x={141.4} y={16} width={3.2} height={10} rx={1} />
+              <rect x={147.4} y={16} width={3.2} height={10} rx={1} />
+            </g>
+          ) : (
+            <path d="M 142.5 15.5 L 152 21 L 142.5 26.5 Z" fill="#67E8F9" style={{ pointerEvents: 'none' }} />
+          )}
+        </g>
+        {/* frequency slider: 0.5 .. 10 Hz */}
+        <foreignObject x={9} y={38} width={114} height={28}>
+          <div className="ll-pulse-slider" onPointerDown={(e) => e.stopPropagation()}>
+            <input
+              type="range"
+              min={PULSE_MIN_HZ}
+              max={PULSE_MAX_HZ}
+              step={0.5}
+              value={hz}
+              onChange={(e) => onSetPulseHz(node.id, Number(e.target.value))}
+              aria-label={'Pulse generator frequency (' + node.label + ')'}
+              title={'Pulse frequency: ' + hz + ' Hz'}
+            />
+          </div>
+        </foreignObject>
+        <text x={129} y={57} fill={active ? '#67E8F9' : '#94A3B8'} fontSize={11} fontWeight={700}
+          fontFamily="JetBrains Mono, monospace"
+          style={{ pointerEvents: 'none' }}>{hz} Hz</text>
+        {/* output port */}
+        <Port nodeId={node.id} portIndex={0} dir="out" cx={w} cy={h / 2}
+          fill={active ? '#22D3EE' : '#475569'} onPortDown={onPortDown} />
+      </g>
+    );
+  }
+
+  // ----- Constant sources (CONST 1 / CONST 0) -----
+  if (node.type === 'CONST1' || node.type === 'CONST0') {
+    const one = node.type === 'CONST1';
+    return (
+      <g transform={'translate(' + node.x + ',' + node.y + ')'}>
+        <g className="gate gate-hitbox"
+          onPointerDown={(e) => { if (e.pointerType === 'mouse' && e.button !== 0) return; e.stopPropagation(); e.preventDefault(); capturePointer(e); onSelect(node.id, e); }}>
+          <rect width={w} height={h} rx={10}
+            fill="#1E293B"
+            stroke={selected ? '#22D3EE' : (active ? '#0E7490' : '#334155')}
+            strokeWidth={1.5}
+            className="gate-shape" />
+          <text x={12} y={h / 2 + 4} fill="#94A3B8" fontSize={11} fontWeight={700}
+            fontFamily="JetBrains Mono, monospace"
+            style={{ pointerEvents: 'none' }}>{one ? 'CONST 1' : 'CONST 0'}</text>
+          <text x={w - 26} y={h / 2 + 5} fill={active ? '#22D3EE' : '#64748B'} fontSize={14}
+            fontWeight={700} fontFamily="JetBrains Mono, monospace"
+            style={{ pointerEvents: 'none' }}>{one ? '1' : '0'}</text>
+        </g>
+        <Port nodeId={node.id} portIndex={0} dir="out" cx={w} cy={h / 2}
+          fill={active ? '#22D3EE' : '#475569'} onPortDown={onPortDown} />
+      </g>
+    );
+  }
 
   // ----- INPUT switch -----
   if (node.type === 'INPUT') {
@@ -483,6 +600,8 @@ export default function Sandbox2D({ onSwitchMode }) {
   const [cut, setCut] = useState(null); // {pointerId, sx, sy, cx, cy, startWorld, curWorld, hits}
   const [ioError, setIoError] = useState(''); // import error banner text
   const [gateQuery, setGateQuery] = useState(''); // GATES search filter
+  const [toast, setToast] = useState(''); // "Added Half Adder (6 nodes, 6 wires)."
+  const toastTimerRef = useRef(0);
 
   const svgRef = useRef(null);
   const idCounter = useRef(1);
@@ -561,6 +680,19 @@ export default function Sandbox2D({ onSwitchMode }) {
     return { x: clientX - rect.left, y: clientY - rect.top };
   }, []);
 
+  // ---------- Toast (preset added, ...) ----------
+  const showToast = useCallback((msg) => {
+    setToast(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = 0;
+      setToast('');
+    }, 3200);
+  }, []);
+  useEffect(() => () => {
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+  }, []);
+
   // ---------- Palette: add component at canvas center ----------
   const addComponent = useCallback((type) => {
     const rect = svgRef.current ? svgRef.current.getBoundingClientRect() : { width: 1200, height: 800 };
@@ -572,6 +704,16 @@ export default function Sandbox2D({ onSwitchMode }) {
       node = { id: 'in_' + idCounter.current, type, label: 'IN' + idCounter.current, x: cx, y: cy, state: 0 };
     } else if (type === 'OUTPUT') {
       node = { id: 'led_' + idCounter.current, type, label: 'OUT' + idCounter.current, x: cx, y: cy, state: 0 };
+    } else if (type === 'PULSE') {
+      node = {
+        id: 'pulse_' + idCounter.current, type, label: 'PULSE', x: cx, y: cy,
+        state: 0, hz: PULSE_DEFAULT_HZ, running: true,
+      };
+    } else if (type === 'CONST1' || type === 'CONST0') {
+      node = {
+        id: 'src_' + idCounter.current, type, label: type === 'CONST1' ? '1' : '0',
+        x: cx, y: cy, state: type === 'CONST1' ? 1 : 0,
+      };
     } else {
       node = { id: 'g_' + idCounter.current, type, label: type, x: cx, y: cy, state: 0 };
     }
@@ -840,6 +982,67 @@ export default function Sandbox2D({ onSwitchMode }) {
     ));
   }, []);
 
+  // ---------- PULSE generators (clock sources) ----------
+  // Transport controls (frequency slider, play / pause) are intentionally
+  // NOT recorded in undo history — like the 3D toolbar clock, they are live
+  // instrument settings rather than circuit edits.
+  const setPulseHz = useCallback((id, hz) => {
+    const nextHz = normalizeHz(hz);
+    setNodes(prev => prev.map(n => (
+      n.id === id && n.type === 'PULSE' ? { ...n, hz: nextHz } : n
+    )));
+  }, []);
+
+  const togglePulseRun = useCallback((id) => {
+    recordRef.current(nodesRef.current, wiresRef.current);
+    setNodes(prev => prev.map(n => (
+      n.id === id && n.type === 'PULSE' ? { ...n, running: n.running === false } : n
+    )));
+  }, []);
+
+  // Each running PULSE flips its own `state` every half period
+  // (period = 1 / hz, 50 % duty). The simulator reads `state` as the source
+  // level, so every toggle re-evaluates the whole circuit — a PULSE wired to
+  // CLK / EN produces real rising edges for flip-flops and latches.
+  // The spec string only changes when a pulse is added, removed, paused or
+  // re-tuned, so the timers keep their phase while the circuit is edited.
+  const pulseSpec = useMemo(() => {
+    const parts = [];
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      if (n.type === 'PULSE' && n.running !== false) {
+        parts.push(n.id + ':' + normalizeHz(n.hz));
+      }
+    }
+    return parts.join('|');
+  }, [nodes]);
+
+  useEffect(() => {
+    if (pulseSpec.length === 0) return undefined;
+    const entries = pulseSpec.split('|');
+    const timers = [];
+    for (let i = 0; i < entries.length; i++) {
+      const cut = entries[i].lastIndexOf(':');
+      const id = entries[i].slice(0, cut);
+      const hz = Number(entries[i].slice(cut + 1)) || 1;
+      const half = Math.max(50, 500 / hz);
+      let alive = true;
+      const tick = () => {
+        if (!alive) return;
+        setNodes(prev => prev.map(n => (
+          n.id === id && n.type === 'PULSE' && n.running !== false
+            ? { ...n, state: n.state ? 0 : 1 }
+            : n
+        )));
+        timers[i] = window.setTimeout(tick, half);
+      };
+      timers[i] = window.setTimeout(tick, half);
+    }
+    return () => {
+      for (let i = 0; i < timers.length; i++) window.clearTimeout(timers[i]);
+    };
+  }, [pulseSpec]);
+
   // ---------- Delete ----------
   const deleteNode = useCallback((id) => {
     if (!nodesRef.current.some(n => n.id === id)) return;
@@ -869,18 +1072,22 @@ export default function Sandbox2D({ onSwitchMode }) {
   }, []);
 
   // ---------- Presets / clear ----------
+  // ADDITIVE: loading a preset appends it to the current circuit (placed to
+  // the right, 2 grid cells lower, with colliding ids regenerated) instead of
+  // replacing what is already on the canvas. Clear Canvas is how to start
+  // fresh. One undo step reverts the whole preset-add.
   const loadPreset = useCallback((key) => {
     const preset = PRESET_LIST.find(p => p.key === key);
     if (!preset) return;
     const built = preset.build();
+    const res = addCircuit(nodesRef.current, wiresRef.current, built);
     recordRef.current(nodesRef.current, wiresRef.current);
-    setNodes(built.nodes);
-    setWires(built.wires);
+    setNodes(res.nodes);
+    setWires(res.wires);
     setSelectedId(null);
     setPendingWire(null);
-    setPan({ x: 40, y: 40 });
-    idCounter.current += 500; // avoid id collisions across loads
-  }, []);
+    showToast(addedMessage(preset.label, res));
+  }, [showToast]);
 
   const clearCanvas = useCallback(() => {
     if (nodesRef.current.length === 0 && wiresRef.current.length === 0) return;
@@ -999,7 +1206,12 @@ export default function Sandbox2D({ onSwitchMode }) {
     gateMatches('OPEN-COLLECTOR') || gateMatches('SCHMITT TRIGGER') || gateMatches('HALF-ADDER CELL') ||
     gateMatches('FULL-ADDER CELL');
   const showGroupIO = noFilter || gateMatches('INPUT SWITCH') || gateMatches('OUTPUT LED');
-  const noGateMatches = !showGroupGates && !showGroupSpecial && !showGroupIO;
+  // SOURCES: clock-style power sources (pulse generator + constants). They
+  // match the words "SOURCE" and "CLOCK" too, so a filter for either finds them.
+  const sourcesMatch = gateMatches('PULSE GEN') || gateMatches('CLOCK') || gateMatches('SOURCE') ||
+    gateMatches('CONST 1') || gateMatches('CONST 0');
+  const showGroupSources = noFilter || sourcesMatch;
+  const noGateMatches = !showGroupGates && !showGroupSpecial && !showGroupIO && !showGroupSources;
 
   // ============================================================
   // Render
@@ -1043,6 +1255,18 @@ export default function Sandbox2D({ onSwitchMode }) {
             />
             {noGateMatches && (
               <div className="ll-search-empty">No component matches “{gateQuery.trim()}”.</div>
+            )}
+            {showGroupSources && (
+              <div className="ll-source-group">
+                <div className="ll-subhead">Sources</div>
+                <div className="ll-gate-grid">
+                  {(noFilter || gateMatches('PULSE GEN') || gateMatches('CLOCK') || gateMatches('SOURCE')) && (
+                    <PaletteButton label="PULSE GEN" onClick={() => addComponent('PULSE')} accent wide />
+                  )}
+                  {gateMatches('CONST 1') && <PaletteButton label="CONST 1" onClick={() => addComponent('CONST1')} compact />}
+                  {gateMatches('CONST 0') && <PaletteButton label="CONST 0" onClick={() => addComponent('CONST0')} compact />}
+                </div>
+              </div>
             )}
             {showGroupGates && (
               <div className="ll-gate-grid">
@@ -1095,6 +1319,7 @@ export default function Sandbox2D({ onSwitchMode }) {
         <section className="ll-section ll-section-presets" aria-label="Presets">
           <div className="ll-section-head">Presets</div>
           <div className="ll-section-body ll-preset-list">
+            <div className="ll-section-note">Presets are added to your canvas. Use Clear Canvas to start fresh.</div>
             <PresetButton label="Half Adder" onClick={() => loadPreset('half-adder')} />
             <PresetButton label="Full Adder" onClick={() => loadPreset('full-adder')} />
             <PresetButton label="Half Subtractor" onClick={() => loadPreset('half-subtractor')} />
@@ -1234,6 +1459,9 @@ export default function Sandbox2D({ onSwitchMode }) {
             <button type="button" onClick={dismissIoError} aria-label="Dismiss import error">✕</button>
           </div>
         )}
+        {toast && (
+          <div className="ll-toast" role="status" aria-live="polite">{toast}</div>
+        )}
 
         <div className="relative flex min-h-0 flex-1">
           {/* ---------- Canvas ---------- */}
@@ -1326,6 +1554,8 @@ export default function Sandbox2D({ onSwitchMode }) {
                   onPortDown={startWireDrag}
                   onToggleInput={toggleInput}
                   onDelete={deleteNode}
+                  onSetPulseHz={setPulseHz}
+                  onTogglePulseRun={togglePulseRun}
                 />
               </g>
             </svg>
@@ -1415,7 +1645,10 @@ function PresetButton({ label, onClick }) {
 // ============================================================
 // Node layer — renders each node as explicit JSX (no .map on grid)
 // ============================================================
-function NodeLayer({ nodes, sim, selectedId, onSelect, onPortDown, onToggleInput, onDelete }) {
+function NodeLayer({
+  nodes, sim, selectedId, onSelect, onPortDown, onToggleInput, onDelete,
+  onSetPulseHz, onTogglePulseRun,
+}) {
   // We intentionally iterate the *live* node list (circuit contents are
   // dynamic), but every element is rendered through the explicit
   // CircuitNode component — there is no grid of mapped cells.
@@ -1431,6 +1664,8 @@ function NodeLayer({ nodes, sim, selectedId, onSelect, onPortDown, onToggleInput
           onPortDown={onPortDown}
           onToggleInput={onToggleInput}
           onDelete={onDelete}
+          onSetPulseHz={onSetPulseHz}
+          onTogglePulseRun={onTogglePulseRun}
         />
       ))}
     </g>

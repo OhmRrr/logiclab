@@ -47,9 +47,30 @@ export const GATE_DEFS = {
   FA:      { inputs: 3, outputs: 2, label: 'FA' },        // full-adder cell: out0 = Sum, out1 = Carry
   INPUT:   { inputs: 0, outputs: 1, label: 'INPUT' },
   OUTPUT:  { inputs: 1, outputs: 0, label: 'OUTPUT' },
+  // Sources (no inputs, one output). Their level is driven by the node's
+  // `state` field instead of by upstream wires:
+  //   PULSE  — square-wave clock; the sandbox toggles `state` at `hz` Hz
+  //            (period = 1/hz, 50% duty). `running: false` freezes the level.
+  //   CONST1 / CONST0 — fixed logic 1 / logic 0 (state is ignored).
+  PULSE:   { inputs: 0, outputs: 1, label: 'PULSE' },
+  CONST1:  { inputs: 0, outputs: 1, label: '1' },
+  CONST0:  { inputs: 0, outputs: 1, label: '0' },
 };
 
 export const TWO_INPUT_GATES = ['AND', 'OR', 'NAND', 'NOR', 'XOR', 'XNOR'];
+
+// Types that drive their own value instead of computing it from inputs.
+export function isSourceType(type) {
+  return type === 'INPUT' || type === 'PULSE' || type === 'CONST1' || type === 'CONST0';
+}
+
+// Logic level a source drives: INPUT / PULSE follow their `state`,
+// constants are fixed.
+export function sourceLevel(n) {
+  if (n.type === 'CONST1') return 1;
+  if (n.type === 'CONST0') return 0;
+  return n.state ? 1 : 0;
+}
 
 export function evalGate(type, vals) {
   const a = vals[0] || 0;
@@ -81,6 +102,9 @@ export function evalGate(type, vals) {
     case 'FA':     return (a ^ b ^ c);                      // out0 = Sum
     case 'OUTPUT': return a === 1 ? 1 : 0;  // LED: passes signal through
     case 'INPUT':  return a === 1 ? 1 : 0;
+    case 'PULSE':  return a === 1 ? 1 : 0;  // level comes from node.state (see simulate)
+    case 'CONST1': return 1;
+    case 'CONST0': return 0;
     default:       return 0;
   }
 }
@@ -141,11 +165,12 @@ export function simulate(nodes, edges) {
 
   const values = {};
   nodes.forEach(n => {
-    // For cyclic (feedback) circuits, seed gates with their last known
-    // value so the fixpoint settles on the *held* latch state rather
-    // than resetting to 0 on every re-simulation.
-    if (n.type === 'INPUT') {
-      values[n.id] = n.state ? 1 : 0;
+    // Sources (INPUT switch, PULSE clock, CONST1 / CONST0) are seeded from
+    // their own level. For cyclic (feedback) circuits, gates are seeded with
+    // their last known value so the fixpoint settles on the *held* latch
+    // state rather than resetting to 0 on every re-simulation.
+    if (isSourceType(n.type)) {
+      values[n.id] = sourceLevel(n);
     } else if (n.prevValue !== undefined) {
       values[n.id] = n.prevValue;
     } else {
@@ -168,9 +193,11 @@ export function simulate(nodes, edges) {
 
     for (let i = 0; i < order.length; i++) {
       const node = byId[order[i]];
-      if (!node || node.type === 'INPUT') continue;
+      if (!node) continue;
       const def = GATE_DEFS[node.type];
-      if (!def) continue;
+      // Sources have no inputs: their values were seeded above and never
+      // change during fixpoint iteration.
+      if (!def || def.inputs === 0) continue;
       const ins = [];
       for (let p = 0; p < def.inputs; p++) {
         // Read LIVE values: in topo order, upstream gates were already

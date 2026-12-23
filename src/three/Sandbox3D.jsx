@@ -33,13 +33,15 @@ import { PRESETS } from '../presets.js';
 import { explainCircuit } from '../circuitExplainer.js';
 import { useCircuitHistory } from '../history.js';
 import {
-  CIRCUIT_FILENAME, downloadCircuit, readCircuitFile,
+  CIRCUIT_FILENAME, PULSE_DEFAULT_HZ, PULSE_MAX_HZ, PULSE_MIN_HZ,
+  downloadCircuit, normalizeHz, readCircuitFile,
 } from '../circuitIO.js';
+import { addCircuit, addedMessage } from '../circuitOps.js';
 import { componentTooltip, portLabel } from '../gateHints.js';
 import {
   PX, CHIP_W, CHIP_Y, CHIP_TOP_Y, PIN_LEN, PIN_Y, SWITCH_PORT_DX, LED_PORT_DX, BENCH,
   GEO, MAT, NO_RAYCAST, portZOffsets, portWorldPos, portsOfNodes,
-  gateLabelTexture, ioLabelTexture, wireCurve, buildWireGeometry,
+  gateLabelTexture, ioLabelTexture, wireCurve, wireLane, buildWireGeometry,
 } from './resources.js';
 import { computeFitCamera } from './fit.js';
 import { computeWireSignals } from './signals.js';
@@ -202,6 +204,8 @@ function circuitReducer(state, action) {
     case 'set-clock': {
       // Clock edge: drives every clocked INPUT switch (CLK / CK / CP / EN) to
       // one level through the same simulator — no extra engine, no history.
+      // A PULSE generator clocked by its own play/pause button is untouched
+      // here so the toolbar clock and a running PULSE can never fight.
       const level = action.value ? 1 : 0;
       let changed = false;
       const next = [];
@@ -216,6 +220,55 @@ function circuitReducer(state, action) {
       }
       if (!changed) return state;
       return { nodes: settle(next, wires), wires };
+    }
+    case 'pulse-tick': {
+      // One half-period of a PULSE generator: flip its own state, then settle
+      // the whole circuit (a rising edge on CLK latches flip-flops / latches).
+      let toggled = false;
+      const next = [];
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i];
+        if (n.type === 'PULSE' && n.id === action.id && n.running !== false) {
+          next.push({ ...n, state: n.state ? 0 : 1 });
+          toggled = true;
+        } else {
+          next.push(n);
+        }
+      }
+      if (!toggled) return state;
+      return { nodes: settle(next, wires), wires };
+    }
+    case 'set-pulse-hz': {
+      // Live instrument setting (not recorded in undo history, like the clock).
+      const hz = action.hz;
+      let changed = false;
+      const next = [];
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i];
+        if (n.type === 'PULSE' && n.id === action.id && n.hz !== hz) {
+          next.push({ ...n, hz });
+          changed = true;
+        } else {
+          next.push(n);
+        }
+      }
+      if (!changed) return state;
+      return { nodes: next, wires };
+    }
+    case 'toggle-pulse-run': {
+      let changed = false;
+      const next = [];
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i];
+        if (n.type === 'PULSE' && n.id === action.id) {
+          next.push({ ...n, running: n.running === false });
+          changed = true;
+        } else {
+          next.push(n);
+        }
+      }
+      if (!changed) return state;
+      return { nodes: next, wires };
     }
     case 'restore':
       // Undo / redo: the snapshot already carries settled prevValues.
@@ -415,11 +468,14 @@ function pulseRamp(k) {
   const d = (k - 0.55) / 0.45;
   return d >= 1 ? 0 : 1 - d;
 }
-function restoreWireMaterial(p) {
-  if (p.mesh) p.mesh.material = p.on ? MAT.wireOn : MAT.wire;
+function restoreWireMaterial(p, traceSet) {
+  if (!p.mesh) return;
+  // A wire that is part of the 3D Signal Trace stays amber after a pulse ends.
+  if (traceSet && traceSet.has(p.id)) p.mesh.material = MAT.wireTrace;
+  else p.mesh.material = p.on ? MAT.wireOn : MAT.wire;
 }
 
-function Pulses({ pulseRef, wireMeshesRef }) {
+function Pulses({ pulseRef, wireMeshesRef, traceRef }) {
   const meshRef = useRef(null);
   const invalidate = useThree((s) => s.invalidate);
   const stRef = useRef({ active: [] });
@@ -431,17 +487,21 @@ function Pulses({ pulseRef, wireMeshesRef }) {
 
   useEffect(() => {
     const st = stRef.current;
+    const traceSet = () => (traceRef ? traceRef.current : null);
     const api = {
       trigger(entries) {
         // A new burst replaces the old one: settle whatever was still glowing.
-        for (let i = 0; i < st.active.length; i++) restoreWireMaterial(st.active[i]);
+        for (let i = 0; i < st.active.length; i++) restoreWireMaterial(st.active[i], traceSet());
         st.active = [];
         const n = Math.min(entries.length, PULSE_POOL);
+        const traced = traceSet();
         for (let i = 0; i < n; i++) {
           const e = entries[i];
           const mesh = wireMeshesRef.current.get(e.id) || null;
-          if (mesh) mesh.material = e.on ? MAT.wirePulseOn : MAT.wirePulseOff;
-          st.active.push({ on: !!e.on, mesh, t: 0, curve: wireCurve(e.a, e.b) });
+          const inTrace = !!(traced && traced.has(e.id));
+          if (mesh && !inTrace) mesh.material = e.on ? MAT.wirePulseOn : MAT.wirePulseOff;
+          // Each spark follows the same stacked-lane curve as its wire tube.
+          st.active.push({ id: e.id, on: !!e.on, mesh, t: 0, curve: wireCurve(e.a, e.b, e.lane) });
         }
         if (st.active.length > 0) invalidate();
       },
@@ -449,12 +509,12 @@ function Pulses({ pulseRef, wireMeshesRef }) {
     pulseRef.current = api;
     return () => {
       if (pulseRef.current === api) pulseRef.current = null;
-      for (let i = 0; i < st.active.length; i++) restoreWireMaterial(st.active[i]);
+      for (let i = 0; i < st.active.length; i++) restoreWireMaterial(st.active[i], traceSet());
       st.active = [];
       MAT.wirePulseOn.emissiveIntensity = 1.0;
       MAT.wirePulseOff.emissiveIntensity = 0.0;
     };
-  }, [pulseRef, wireMeshesRef, invalidate]);
+  }, [pulseRef, wireMeshesRef, traceRef, invalidate]);
 
   useFrame((_, delta) => {
     const mesh = meshRef.current;
@@ -465,6 +525,7 @@ function Pulses({ pulseRef, wireMeshesRef }) {
       return;
     }
     const dt = Math.min(delta, 0.05);
+    const traced = traceRef ? traceRef.current : null;
     let alive = 0;
     let peakOn = 0;
     let peakOff = 0;
@@ -473,7 +534,7 @@ function Pulses({ pulseRef, wireMeshesRef }) {
       p.t += dt;
       const k = p.t / PULSE_DURATION;
       if (k >= 1) {
-        restoreWireMaterial(p);
+        restoreWireMaterial(p, traced);
         continue;
       }
       const ramp = pulseRamp(k);
@@ -502,6 +563,76 @@ function Pulses({ pulseRef, wireMeshesRef }) {
     <instancedMesh
       ref={meshRef}
       args={SPARK_ARGS}
+      raycast={NO_RAYCAST}
+      frustumCulled={false}
+    />
+  );
+}
+
+// ---------- 3D-only Signal Trace probes ----------
+// Slow-motion glowing probes loop along every wire on the forward path from
+// the selected chip (selected node -> every downstream chip). Unlike the
+// short-lived edge pulses, these drift at a constant pace so the eye can follow
+// the signal through stacked-lane 3D arcs at any orbit angle.
+// One InstancedMesh pool draws every probe (no per-wire meshes).
+const TRACE_PROBES_PER_WIRE = 2;
+const TRACE_POOL = 48;
+const TRACE_PERIOD = 3.2; // seconds for a probe to travel one wire
+const TRACE_ARGS = [GEO.spark, MAT.traceSpark, TRACE_POOL];
+const _tracePoint = new THREE.Vector3();
+const _traceDummy = new THREE.Object3D();
+
+function TracePulses({ wires }) {
+  const meshRef = useRef(null);
+  const invalidate = useThree((s) => s.invalidate);
+  const tRef = useRef(0);
+  const curves = useMemo(
+    () => wires.map((w) => wireCurve(w.a, w.b, w.lane)),
+    [wires]
+  );
+
+  useLayoutEffect(() => {
+    if (meshRef.current) meshRef.current.count = 0;
+  }, []);
+
+  useEffect(() => {
+    // Re-render once whenever the traced set changes (including turning off,
+    // which must clear the previously drawn probes).
+    invalidate();
+  }, [curves, invalidate]);
+
+  useFrame((_, delta) => {
+    const mesh = meshRef.current;
+    if (!mesh) return;
+    if (curves.length === 0) {
+      if (mesh.count !== 0) mesh.count = 0;
+      tRef.current = 0;
+      return;
+    }
+    tRef.current = (tRef.current + Math.min(delta, 0.05)) % (TRACE_PERIOD * 12);
+    let n = 0;
+    for (let i = 0; i < curves.length && n < TRACE_POOL; i++) {
+      for (let j = 0; j < TRACE_PROBES_PER_WIRE && n < TRACE_POOL; j++) {
+        const u = (tRef.current / TRACE_PERIOD + j / TRACE_PROBES_PER_WIRE + i * 0.23) % 1;
+        curves[i].getPoint(u, _tracePoint);
+        const s = 1.25 + 0.55 * Math.sin(Math.PI * u); // swell mid-arc, taper at pins
+        _traceDummy.position.copy(_tracePoint);
+        _traceDummy.rotation.set(0, 0, 0);
+        _traceDummy.scale.set(s, s, s);
+        _traceDummy.updateMatrix();
+        mesh.setMatrixAt(n, _traceDummy.matrix);
+        n += 1;
+      }
+    }
+    mesh.count = n;
+    mesh.instanceMatrix.needsUpdate = true;
+    invalidate(); // keep the slow-motion probes looping while Trace is on
+  });
+
+  return (
+    <instancedMesh
+      ref={meshRef}
+      args={TRACE_ARGS}
       raycast={NO_RAYCAST}
       frustumCulled={false}
     />
@@ -819,11 +950,15 @@ function WirePreview({ previewRef }) {
 // rebuilt only when one of its endpoints moves, and disposed on removal.
 // The mesh registers itself so the pulse driver can swap its material for a
 // few frames without re-rendering React.
-function WireMesh({ id, ax, ay, az, bx, by, bz, on, registerWire, unregisterWire }) {
+function WireMesh({
+  id, ax, ay, az, bx, by, bz, on, lane, trace, registerWire, unregisterWire,
+}) {
   const meshRef = useRef(null);
   const geo = useMemo(
-    () => buildWireGeometry({ x: ax, y: ay, z: az }, { x: bx, y: by, z: bz }),
-    [ax, ay, az, bx, by, bz]
+    // `lane` raises the arch: 3D-only stacked wire heights so crossing wires
+    // pass over each other at different levels instead of sharing one plane.
+    () => buildWireGeometry({ x: ax, y: ay, z: az }, { x: bx, y: by, z: bz }, lane || 0),
+    [ax, ay, az, bx, by, bz, lane]
   );
   useEffect(() => () => geo.dispose(), [geo]);
   useEffect(() => {
@@ -836,7 +971,7 @@ function WireMesh({ id, ax, ay, az, bx, by, bz, on, registerWire, unregisterWire
     <mesh
       ref={meshRef}
       geometry={geo}
-      material={on ? MAT.wireOn : MAT.wire}
+      material={trace ? MAT.wireTrace : on ? MAT.wireOn : MAT.wire}
       raycast={NO_RAYCAST}
       frustumCulled={false}
     />
@@ -1036,6 +1171,8 @@ export default function Sandbox3D({ onSwitchMode }) {
   const [clockHz, setClockHz] = useState(1); // continuous clock speed (0.5 .. 4 Hz)
   const [clockRunning, setClockRunning] = useState(false);
   const [clockLit, setClockLit] = useState(false); // HUD dot: flips on every clock edge
+  const [toast, setToast] = useState(''); // "Added Half Adder (6 nodes, 6 wires)."
+  const [traceOn, setTraceOn] = useState(false); // 3D-only Signal Trace mode
 
   const wrapRef = useRef(null);
   const apiRef = useRef(null);
@@ -1053,6 +1190,7 @@ export default function Sandbox3D({ onSwitchMode }) {
   const clockIdsRef = useRef([]);
   const clockHzRef = useRef(1);
   const didInitialFit = useRef(false);
+  const toastTimerRef = useRef(0);
 
   // ---------- Simulation (same engine as 2D; settled values are persisted by
   // the reducer whenever the circuit logic changes) ----------
@@ -1065,6 +1203,51 @@ export default function Sandbox3D({ onSwitchMode }) {
     () => computeWireSignals(nodes, wires, sim.values),
     [nodes, wires, sim]
   );
+
+  // ---------- 3D-only Signal Trace ----------
+  // When Trace is on and a node is selected, highlight the whole forward
+  // signal path: the selected node, every wire reachable from its outputs and
+  // every downstream chip those wires reach. Pure graph reachability over the
+  // wire list; depends on `wires` (stable across value-only updates).
+  const trace = useMemo(() => {
+    const nodeIds = new Set();
+    const wireIds = new Set();
+    if (!traceOn || !selectedId) return { nodeIds, wireIds };
+    const adj = new Map();
+    for (let i = 0; i < wires.length; i++) {
+      const w = wires[i];
+      const list = adj.get(w.from);
+      if (list) list.push(w);
+      else adj.set(w.from, [w]);
+    }
+    nodeIds.add(selectedId);
+    const queue = [selectedId];
+    for (let q = 0; q < queue.length; q++) {
+      const outs = adj.get(queue[q]);
+      if (!outs) continue;
+      for (let i = 0; i < outs.length; i++) {
+        const w = outs[i];
+        wireIds.add(w.id);
+        if (!nodeIds.has(w.to)) {
+          nodeIds.add(w.to);
+          queue.push(w.to);
+        }
+      }
+    }
+    return { nodeIds, wireIds };
+  }, [traceOn, selectedId, wires]);
+  // Mirror for the pulse driver (reads through a ref, never re-renders).
+  const traceWireRef = useRef(trace.wireIds);
+  useEffect(() => { traceWireRef.current = trace.wireIds; }, [trace]);
+
+  // The selected PULSE generator (if any) gets live frequency / play-pause
+  // controls in the toolbar — 3D has no DOM slider inside the WebGL canvas.
+  const selectedPulse = useMemo(() => {
+    for (let i = 0; i < nodes.length; i++) {
+      if (nodes[i].id === selectedId && nodes[i].type === 'PULSE') return nodes[i];
+    }
+    return null;
+  }, [nodes, selectedId]);
 
   // ---------- Truth table (memoized on structure, not on positions/state) ----------
   const structureKey = useMemo(() => {
@@ -1176,6 +1359,19 @@ export default function Sandbox3D({ onSwitchMode }) {
     if (snap) applySnapshot(snap);
   }, [historyRedo, applySnapshot]);
 
+  // ---------- Toast (preset added, ...) ----------
+  const showToast = useCallback((msg) => {
+    setToast(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = 0;
+      setToast('');
+    }, 3200);
+  }, []);
+  useEffect(() => () => {
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+  }, []);
+
   // ---------- Actions ----------
   const addComponent = useCallback((type) => {
     const k = idCounter.current;
@@ -1186,7 +1382,17 @@ export default function Sandbox3D({ onSwitchMode }) {
     let node;
     if (type === 'INPUT') node = { id: 'in_' + k, type, label: 'IN' + k, x, y, state: 0 };
     else if (type === 'OUTPUT') node = { id: 'led_' + k, type, label: 'OUT' + k, x, y, state: 0 };
-    else node = { id: 'g_' + k, type, label: type, x, y, state: 0 };
+    else if (type === 'PULSE') {
+      node = {
+        id: 'pulse_' + k, type, label: 'PULSE', x, y,
+        state: 0, hz: PULSE_DEFAULT_HZ, running: true,
+      };
+    } else if (type === 'CONST1' || type === 'CONST0') {
+      node = {
+        id: 'src_' + k, type, label: type === 'CONST1' ? '1' : '0', x, y,
+        state: type === 'CONST1' ? 1 : 0,
+      };
+    } else node = { id: 'g_' + k, type, label: type, x, y, state: 0 };
     idCounter.current += 1;
     recordHistory(nodesRef.current, wiresRef.current);
     dispatch({ type: 'add-node', node });
@@ -1194,19 +1400,23 @@ export default function Sandbox3D({ onSwitchMode }) {
     // No auto-frame on a single added gate — only presets / imports re-frame.
   }, [recordHistory]);
 
+  // ADDITIVE: a preset is appended to the current circuit (shifted right and
+  // 2 grid cells down, colliding ids regenerated by addCircuit) instead of
+  // replacing it. One undo step reverts the whole preset-add; the camera then
+  // auto-fits the combined circuit so old and new chips are both in frame.
   const loadPreset = useCallback((key) => {
     const preset = PRESETS.find((p) => p.key === key);
     if (!preset) return;
     const built = preset.build();
+    const res = addCircuit(nodesRef.current, wiresRef.current, built);
     recordHistory(nodesRef.current, wiresRef.current);
-    setClockRunning(false);
-    dispatch({ type: 'load', nodes: built.nodes, wires: built.wires });
+    dispatch({ type: 'load', nodes: res.nodes, wires: res.wires });
     setSelectedId(null);
     setBakeTick((t) => t + 1);
     setPulseEpoch((e) => e + 1);
-    idCounter.current += 500; // avoid id collisions across loads
-    fitToView(built.nodes); // auto-frame the loaded preset
-  }, [recordHistory, fitToView]);
+    fitToView(res.nodes); // auto-frame old + newly added circuits together
+    showToast(addedMessage(preset.label, res));
+  }, [recordHistory, fitToView, showToast]);
 
   const clearCanvas = useCallback(() => {
     if (nodesRef.current.length === 0 && wiresRef.current.length === 0) return;
@@ -1309,6 +1519,55 @@ export default function Sandbox3D({ onSwitchMode }) {
       setClockLit(false);
     };
   }, [clockRunning, clockCount]);
+
+  // ---------- PULSE generators (clock sources on the bench) ----------
+  // Each running PULSE flips its own `state` every half period (period = 1/hz,
+  // 50 % duty). The reducer settles the whole circuit on every tick, so a
+  // rising edge on a flip-flop's CLK / EN pin latches data exactly like a
+  // manual toggle would, and the wire-pulse diff turns every edge into sparks.
+  // The spec string only changes when a pulse is added, removed, paused or
+  // re-tuned, so running timers keep their phase while the circuit is edited.
+  const pulseSpec = useMemo(() => {
+    const parts = [];
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      if (n.type === 'PULSE' && n.running !== false) {
+        parts.push(n.id + ':' + normalizeHz(n.hz));
+      }
+    }
+    return parts.join('|');
+  }, [nodes]);
+
+  useEffect(() => {
+    if (pulseSpec.length === 0) return undefined;
+    const entries = pulseSpec.split('|');
+    const timers = [];
+    for (let i = 0; i < entries.length; i++) {
+      const cut = entries[i].lastIndexOf(':');
+      const id = entries[i].slice(0, cut);
+      const hz = Number(entries[i].slice(cut + 1)) || 1;
+      const half = Math.max(50, 500 / hz);
+      let alive = true;
+      const tick = () => {
+        if (!alive) return;
+        dispatch({ type: 'pulse-tick', id });
+        timers[i] = window.setTimeout(tick, half);
+      };
+      timers[i] = window.setTimeout(tick, half);
+    }
+    return () => {
+      for (let i = 0; i < timers.length; i++) window.clearTimeout(timers[i]);
+    };
+  }, [pulseSpec]);
+
+  const onSetPulseHz = useCallback((id, hz) => {
+    // Live instrument setting — not recorded in undo history (like the clock).
+    dispatch({ type: 'set-pulse-hz', id, hz: normalizeHz(hz) });
+  }, []);
+  const onTogglePulseRun = useCallback((id) => {
+    recordRef.current(nodesRef.current, wiresRef.current);
+    dispatch({ type: 'toggle-pulse-run', id });
+  }, []);
 
   // ---------- GATES search filter ----------
   const gateQueryNorm = gateQuery.trim().toLowerCase();
@@ -1541,7 +1800,9 @@ export default function Sandbox3D({ onSwitchMode }) {
         if (!fn || !tn) continue;
         const a = portWorldPos(fn, w.fromPort, 'out');
         const b = portWorldPos(tn, w.toPort, 'in');
-        const pts3 = wireCurve(a, b).getPoints(WIRE_POLY_SEGMENTS);
+        // Same stacked-lane curve as the rendered tube, so the knife cuts the
+        // wire where it appears on screen.
+        const pts3 = wireCurve(a, b, wireLane(i)).getPoints(WIRE_POLY_SEGMENTS);
         const pts = [];
         for (let k = 0; k < pts3.length; k++) {
           const s = project(pts3[k].x, pts3[k].y, pts3[k].z, rect, api);
@@ -1837,6 +2098,8 @@ export default function Sandbox3D({ onSwitchMode }) {
     const ledSockets = [];
     const ledBulbs = [];
     const ledGlows = [];
+    const pulseLamps = [];
+    const pulseGlows = [];
     const ioLabels = [];
     for (let i = 0; i < nodes.length; i++) {
       const n = nodes[i];
@@ -1861,6 +2124,14 @@ export default function Sandbox3D({ onSwitchMode }) {
         const def = GATE_DEFS[n.type];
         if (!def) continue;
         gates.push(n);
+        if (n.type === 'PULSE') {
+          // Blinking clock lamp sitting on the chip's top-right corner: lit
+          // while the generator's level is high, dark while low or paused.
+          const on = n.state ? 1 : 0;
+          const lp = [x + CHIP_W / 2 - 0.34, CHIP_TOP_Y + 0.1, z + 0.3];
+          pulseLamps.push({ p: lp, s: [0.62, 0.62, 0.62], c: on ? LED_ON : LED_OFF });
+          if (on) pulseGlows.push({ p: lp, s: [0.62, 0.62, 0.62] });
+        }
         const zin = portZOffsets(def.inputs);
         for (let p = 0; p < def.inputs; p++) {
           pinItems.push({ p: [x - CHIP_W / 2 - PIN_LEN / 2 + 0.02, PIN_Y, z + zin[p]] });
@@ -1873,7 +2144,10 @@ export default function Sandbox3D({ onSwitchMode }) {
         }
       }
     }
-    return { gates, pinItems, tipItems, switchBases, levers, ledSockets, ledBulbs, ledGlows, ioLabels };
+    return {
+      gates, pinItems, tipItems, switchBases, levers, ledSockets, ledBulbs, ledGlows,
+      pulseLamps, pulseGlows, ioLabels,
+    };
   }, [nodes, sim]);
 
   // Gate/LED ids for the instanced pick targets (switches toggle, LEDs select).
@@ -1922,7 +2196,8 @@ export default function Sandbox3D({ onSwitchMode }) {
       if (!fn || !tn) continue;
       const a = portWorldPos(fn, w.fromPort, 'out');
       const b = portWorldPos(tn, w.toPort, 'in');
-      out.push({ id: w.id, a, b, on: wireOn[w.id] === 1 });
+      // lane: 3D-only stacked arch height (stable per wire index).
+      out.push({ id: w.id, a, b, on: wireOn[w.id] === 1, lane: wireLane(i) });
     }
     return out;
   }, [nodes, wires, wireOn]);
@@ -1943,8 +2218,8 @@ export default function Sandbox3D({ onSwitchMode }) {
       if (!prev) continue;
       const old = prev.get(w.id);
       if (old === undefined || old !== v) {
-        if (w.on) turnedOn.push({ id: w.id, on: true, a: w.a, b: w.b });
-        else turnedOff.push({ id: w.id, on: false, a: w.a, b: w.b });
+        if (w.on) turnedOn.push({ id: w.id, on: true, a: w.a, b: w.b, lane: w.lane });
+        else turnedOff.push({ id: w.id, on: false, a: w.a, b: w.b, lane: w.lane });
       }
     }
     prevWireRef.current = next;
@@ -1952,6 +2227,17 @@ export default function Sandbox3D({ onSwitchMode }) {
     const changed = turnedOn.concat(turnedOff).slice(0, PULSE_POOL);
     if (changed.length > 0 && pulseRef.current) pulseRef.current.trigger(changed);
   }, [wireList, pulseEpoch]);
+
+  // World-space curves of the traced wires, for the slow-motion trace probes.
+  const traceWires = useMemo(() => {
+    if (trace.wireIds.size === 0) return [];
+    const out = [];
+    for (let i = 0; i < wireList.length; i++) {
+      const w = wireList[i];
+      if (trace.wireIds.has(w.id)) out.push({ id: w.id, a: w.a, b: w.b, lane: w.lane });
+    }
+    return out;
+  }, [trace, wireList]);
 
   const clearHover = useCallback(() => {
     if (hoverKeyRef.current === null) return;
@@ -1987,7 +2273,11 @@ export default function Sandbox3D({ onSwitchMode }) {
     gateMatches('OPEN-COLLECTOR') || gateMatches('SCHMITT TRIGGER') || gateMatches('HALF-ADDER CELL') ||
     gateMatches('FULL-ADDER CELL');
   const showGroupIO = noFilter || gateMatches('INPUT SWITCH') || gateMatches('OUTPUT LED');
-  const noGateMatches = !showGroupGates && !showGroupSpecial && !showGroupIO;
+  // SOURCES: clock-style power sources (pulse generator + constants).
+  const showGroupSources = noFilter || gateMatches('PULSE GEN') || gateMatches('CLOCK') ||
+    gateMatches('SOURCE') || gateMatches('CONST 1') || gateMatches('CONST 0');
+  const noGateMatches = !showGroupGates && !showGroupSpecial && !showGroupIO && !showGroupSources;
+  const toggleTrace = useCallback(() => setTraceOn((t) => !t), []);
 
   const target = CAM_TARGET;
 
@@ -2076,12 +2366,26 @@ export default function Sandbox3D({ onSwitchMode }) {
                 </div>
               </>
             )}
+
+            {showGroupSources && (
+              <div className="ll-source-group">
+                <div className="ll-subhead">Sources</div>
+                <div className="ll-gate-grid">
+                  {(noFilter || gateMatches('PULSE GEN') || gateMatches('CLOCK') || gateMatches('SOURCE')) && (
+                    <PaletteButton label="PULSE GEN" onClick={() => addComponent('PULSE')} accent wide />
+                  )}
+                  {gateMatches('CONST 1') && <PaletteButton label="CONST 1" onClick={() => addComponent('CONST1')} compact />}
+                  {gateMatches('CONST 0') && <PaletteButton label="CONST 0" onClick={() => addComponent('CONST0')} compact />}
+                </div>
+              </div>
+            )}
           </div>
         </section>
 
         <section className="ll-section ll-section-presets" aria-label="Presets">
           <div className="ll-section-head">Presets</div>
           <div className="ll-section-body ll-preset-list">
+            <div className="ll-section-note">Presets are added to your workbench. Use Clear Canvas to start fresh.</div>
             <PresetButton label="Half Adder" onClick={() => loadPreset('half-adder')} />
             <PresetButton label="Full Adder" onClick={() => loadPreset('full-adder')} />
             <PresetButton label="Half Subtractor" onClick={() => loadPreset('half-subtractor')} />
@@ -2229,8 +2533,48 @@ export default function Sandbox3D({ onSwitchMode }) {
               />
               <span className="ll-clock-hz">{clockHz} Hz</span>
             </span>
+            {selectedPulse && (
+              <span className="ll-clock-group" data-pulse-controls={selectedPulse.id}>
+                <button
+                  type="button"
+                  className={'ll-tbtn ll-tbtn-icon' + (selectedPulse.running !== false ? ' ll-tbtn-on' : '')}
+                  onClick={() => onTogglePulseRun(selectedPulse.id)}
+                  title={selectedPulse.running !== false ? 'Pause this pulse generator' : 'Run this pulse generator'}
+                  aria-label={selectedPulse.running !== false ? 'Pause pulse generator' : 'Run pulse generator'}
+                >
+                  {selectedPulse.running !== false ? '⏸' : '▶'}
+                </button>
+                <span className="ll-clock-hz">PULSE</span>
+                <input
+                  type="range"
+                  className="ll-clock-slider"
+                  min={PULSE_MIN_HZ}
+                  max={PULSE_MAX_HZ}
+                  step={0.5}
+                  value={normalizeHz(selectedPulse.hz)}
+                  onChange={(e) => onSetPulseHz(selectedPulse.id, Number(e.target.value))}
+                  aria-label="Pulse generator frequency in hertz"
+                  title={'Pulse frequency: ' + normalizeHz(selectedPulse.hz) + ' Hz'}
+                />
+                <span className="ll-clock-hz">{normalizeHz(selectedPulse.hz)} Hz</span>
+              </span>
+            )}
             <span className="ll-tbar-sep" aria-hidden="true" />
 
+            {/* 3D-only Signal Trace: highlights the forward signal path from the
+                selected chip with slow-motion probes along stacked-height arcs */}
+            <button
+              type="button"
+              className={'ll-tbtn' + (traceOn ? ' ll-tbtn-on' : '')}
+              onClick={toggleTrace}
+              aria-pressed={traceOn}
+              title={traceOn
+                ? 'Signal Trace is on — select a chip to light its whole downstream path (click to turn off)'
+                : 'Signal Trace (3D only) — select a chip to light every wire and chip its signal feeds'}
+              data-trace-toggle
+            >
+              Signal Trace
+            </button>
             <button
               type="button"
               className="ll-tbtn"
@@ -2281,6 +2625,9 @@ export default function Sandbox3D({ onSwitchMode }) {
             <span><strong>Import failed:</strong> {ioError}</span>
             <button type="button" onClick={dismissIoError} aria-label="Dismiss import error">✕</button>
           </div>
+        )}
+        {toast && (
+          <div className="ll-toast" role="status" aria-live="polite">{toast}</div>
         )}
 
         <div className="relative flex min-h-0 flex-1">
@@ -2360,12 +2707,16 @@ export default function Sandbox3D({ onSwitchMode }) {
                   ax={w.a.x} ay={w.a.y} az={w.a.z}
                   bx={w.b.x} by={w.b.y} bz={w.b.z}
                   on={w.on}
+                  lane={w.lane}
+                  trace={trace.wireIds.has(w.id)}
                   registerWire={registerWire}
                   unregisterWire={unregisterWire}
                 />
               ))}
               {/* Signal-pulse sparks: one InstancedMesh, pool of PULSE_POOL */}
-              <Pulses pulseRef={pulseRef} wireMeshesRef={wireMeshesRef} />
+              <Pulses pulseRef={pulseRef} wireMeshesRef={wireMeshesRef} traceRef={traceWireRef} />
+              {/* 3D-only Signal Trace: slow-motion probes looping along the traced wires */}
+              <TracePulses wires={traceWires} />
 
               {/* Instanced parts: pins, pin tips */}
               <PartInstances
@@ -2432,12 +2783,31 @@ export default function Sandbox3D({ onSwitchMode }) {
                 unregisterPick={unregisterPick}
               />
 
+              {/* PULSE generator lamps: one instanced pool, blinking at each pulse's level */}
+              <PartInstances
+                geometry={GEO.ledBulb}
+                material={MAT.ledBulb}
+                items={scene.pulseLamps}
+                colored
+                registerPick={registerPick}
+                unregisterPick={unregisterPick}
+              />
+              <PartInstances
+                geometry={GEO.ledGlow}
+                material={MAT.ledGlow}
+                items={scene.pulseGlows}
+                registerPick={registerPick}
+                unregisterPick={unregisterPick}
+              />
+
               {/* Gate chips + top labels (shared geometry, two shared materials) */}
               {scene.gates.map((n) => (
                 <group key={n.id} position={[n.x * PX, 0, n.y * PX]}>
                   <PickMesh
                     geometry={GEO.chip}
-                    material={selectedId === n.id ? MAT.chipSelected : MAT.chip}
+                    material={selectedId === n.id
+                      ? MAT.chipSelected
+                      : trace.nodeIds.has(n.id) ? MAT.chipTrace : MAT.chip}
                     position={[0, CHIP_Y, 0]}
                     castShadow
                     pick={{ kind: 'gate', ids: [n.id] }}

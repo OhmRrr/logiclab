@@ -662,3 +662,87 @@ html, body, #root {
   color: #94A3B8;
   white-space: normal;
 }
+
+/* ---------- Sources palette group (PULSE GEN / CONST 1 / CONST 0) ---------- */
+.ll-source-group {
+  margin-top: 2px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(51, 65, 85, 0.6);
+}
+.ll-section-note {
+  margin: 0 0 6px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: rgba(8, 145, 178, 0.08);
+  border: 1px dashed rgba(34, 211, 238, 0.25);
+  color: #7DD3FC;
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+/* ---------- 2D PULSE GEN frequency slider (inside <foreignObject>) ---------- */
+.ll-pulse-slider {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 100%;
+  cursor: default;
+}
+.ll-pulse-slider input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 4px;
+  margin: 0;
+  border-radius: 2px;
+  background: #0F172A;
+  outline: none;
+  cursor: pointer;
+  accent-color: #22D3EE;
+}
+.ll-pulse-slider input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #22D3EE;
+  border: 2px solid #0B1120;
+  cursor: pointer;
+}
+.ll-pulse-slider input[type="range"]::-moz-range-thumb {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #22D3EE;
+  border: 2px solid #0B1120;
+  cursor: pointer;
+}
+
+/* ---------- Toast (preset added, ...) ---------- */
+.ll-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 22px;
+  z-index: 90;
+  transform: translateX(-50%);
+  padding: 8px 16px;
+  border-radius: 999px;
+  border: 1px solid rgba(34, 211, 238, 0.45);
+  background: rgba(8, 47, 73, 0.94);
+  color: #CFFAFE;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+  white-space: nowrap;
+  animation: toastIn 180ms ease-out;
+}
+@keyframes toastIn {
+  from { opacity: 0; transform: translate(-50%, 8px); }
+  to   { opacity: 1; transform: translate(-50%, 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ll-toast { animation: none; }
+}
